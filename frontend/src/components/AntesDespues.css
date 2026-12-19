@@ -1,0 +1,17 @@
+.before-after,.before-after-single { width: 100%; }
+.before-after__frame,.before-after-single { position: relative; width: 100%; aspect-ratio: 4 / 3; overflow: hidden; background: #e7eeea; border-radius: 12px; touch-action: pan-y; }
+.before-after__image { display: block; width: 100%; height: 100%; object-fit: cover; user-select: none; }
+.before-after__after { position: absolute; inset: 0; }
+.before-after__divider { position: absolute; top: 0; bottom: 0; width: 2px; transform: translateX(-1px); background: #fff; pointer-events: none; }
+.before-after__divider span { position: absolute; top: 50%; left: 50%; display: grid; width: 38px; height: 38px; place-items: center; transform: translate(-50%,-50%); color: #fff; background: #155f59; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 2px 8px #183d3540; }
+.before-after__tag { position: absolute; z-index: 2; bottom: 10px; padding: 5px 9px; color: white; background: #173b35d9; border-radius: 7px; font-size: 12px; font-weight: 700; }
+.before-after__tag--before { left: 10px; }
+.before-after__tag--after { right: 10px; }
+.before-after__range { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; margin: 0; opacity: .001; cursor: ew-resize; touch-action: pan-y; }
+.before-after__frame:focus-within { outline: 3px solid #155f59; outline-offset: 3px; }
+.before-after__skeleton { position: absolute; inset: 0; background: linear-gradient(100deg,#e6ece8 25%,#f7f9f7 40%,#e6ece8 60%); background-size: 220% 100%; animation: before-after-shimmer 1.2s ease-in-out infinite; pointer-events: none; }
+.before-after__error { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: #713e35; background: #f5ece8; text-align: center; }
+.before-after__missing { position: absolute; left: 10px; bottom: 10px; padding: 5px 9px; color: #fff; background: #173b35d9; border-radius: 7px; font-size: 12px; }
+.before-after-empty { display: flex; min-height: 120px; align-items: center; justify-content: center; gap: 8px; color: #5c6b65; background: #f1f5f2; border-radius: 12px; }
+@keyframes before-after-shimmer { to { background-position-x: -220%; } }
+@media (prefers-reduced-motion: reduce) { .before-after__skeleton { animation: none; } }
