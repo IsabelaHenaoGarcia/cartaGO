@@ -1,0 +1,12 @@
+.env
+venv/
+.venv/
+.tools/
+data/*.db
+data/*.graphml
+data/*.geojson
+data/cache/
+uploads/
+__pycache__/
+.pytest_cache/
+*.py[cod]

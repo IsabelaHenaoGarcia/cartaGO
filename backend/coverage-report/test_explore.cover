@@ -1,0 +1,21 @@
+    1: from datetime import datetime
+    1: from types import SimpleNamespace
+    1: from zoneinfo import ZoneInfo
+    1: import pytest
+    1: from app.services import itinerarios
+    1: TZ=ZoneInfo("America/Bogota")
+    8: def fake_site(i,name,cat,cost,dur,open="00:00",close="23:59",cover=False):return SimpleNamespace(id=i,nombre=name,categoria=cat,costo_cop=cost,duracion_min=dur,horario_apertura=open,horario_cierre=close,techado=cover,sombra=cover,descripcion_historica="Dato demo; verificar.",es_demo=True,lat=4.746+i*.001,lon=-75.911)
+    1: def setup(monkeypatch,sites):
+    8:  class S:
+    8:   def __enter__(self):return self
+    8:   def __exit__(self,*a):pass
+   20:   def scalars(self,q):return SimpleNamespace(all=lambda:sites if "sitios" in str(q) else [])
+   14:  monkeypatch.setattr(itinerarios,"SessionLocal",lambda:S());monkeypatch.setattr(itinerarios,"calcular_comparativo",lambda *a,**k:{"ruta_recomendada":{"duracion_min":4,"pct_sombra":60,"indice_comodidad_promedio":75,"es_demo":True}});monkeypatch.setattr(itinerarios,"narrar_itinerario",lambda a,b:{"pasos":[],"fuente":"plantilla"})
+    1: def test_respeta_presupuesto_y_tiempo(monkeypatch):
+    1:  sites=[fake_site(1,"Museo","museo",2000,30),fake_site(2,"Parque","parque",0,20)];setup(monkeypatch,sites);r=itinerarios.planificar(0,90,["parque"],datetime(2026,12,13,8,tzinfo=TZ),{"lat":4.7464,"lon":-75.9117});assert r["resumen"]["total_cop"]<=0 and r["resumen"]["tiempo_total_min"]<=90
+    1: def test_presupuesto_cero_propone_alternativas(monkeypatch):
+    1:  setup(monkeypatch,[fake_site(1,"Museo","museo",1000,20),fake_site(2,"Parque","parque",0,20)]);r=itinerarios.planificar(0,90,[],datetime(2026,12,13,8,tzinfo=TZ),{"lat":4.7464,"lon":-75.9117});assert r["alternativas_gratuitas"]
+    1: def test_filtra_horario_e_interes(monkeypatch):
+    1:  setup(monkeypatch,[fake_site(1,"Museo","museo",0,20,"09:00","17:00"),fake_site(2,"Parque","parque",0,20)]);r=itinerarios.planificar(0,90,["museo"],datetime(2026,12,13,8,tzinfo=TZ),{"lat":4.7464,"lon":-75.9117});assert not r["paradas"]
+    1: def test_intereses_sin_resultados(monkeypatch):
+    1:  setup(monkeypatch,[fake_site(1,"Parque","parque",0,20)]);r=itinerarios.planificar(0,60,["astronomía"],datetime(2026,12,13,8,tzinfo=TZ),{"lat":4.7464,"lon":-75.9117});assert r["sin_resultados"]

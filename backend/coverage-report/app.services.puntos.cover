@@ -1,0 +1,23 @@
+    1: """Créditos auditables y límites diarios sobre el libro mayor."""
+    1: from datetime import datetime, timezone
+    1: from sqlalchemy import select, func
+    1: from fastapi import HTTPException
+    1: from app import config
+    1: from app.db import SessionLocal
+    1: from app.models import Usuario, TransaccionPuntos
+    1: REGLAS={"reporte_validado":config.POINTS_REPORT_VALIDATED,"confirmacion":config.POINTS_REPORT_CONFIRMATION,"reparacion_verificada":config.POINTS_REPAIR_VERIFIED,"siembra":config.POINTS_SEED_PARTICIPATION}
+    1: def otorgar_puntos(usuario_id:int,motivo:str,referencia:str|None=None)->dict:
+    4:  if motivo not in REGLAS:raise ValueError("Motivo de puntos no configurado.")
+    4:  ahora=datetime.now(timezone.utc);inicio=ahora.replace(hour=0,minute=0,second=0,microsecond=0);puntos=REGLAS[motivo]
+    8:  with SessionLocal.begin() as s:
+    4:   u=s.scalar(select(Usuario).where(Usuario.id==usuario_id).with_for_update())
+    4:   if not u:raise HTTPException(404,"Usuario no encontrado.")
+    4:   q=select(func.count()).select_from(TransaccionPuntos).where(TransaccionPuntos.usuario_id==usuario_id,TransaccionPuntos.motivo==motivo,TransaccionPuntos.creado_en>=inicio)
+    4:   limite=config.POINTS_DAILY_TYPE_LIMITS.get(motivo,1)
+    4:   if s.scalar(q)>=limite:raise HTTPException(409,"Alcanzaste el límite diario de esta recompensa.")
+    3:   total=s.scalar(select(func.coalesce(func.sum(TransaccionPuntos.delta),0)).where(TransaccionPuntos.usuario_id==usuario_id,TransaccionPuntos.creado_en>=inicio)) or 0
+    3:   if total+puntos>config.POINTS_DAILY_LIMIT:raise HTTPException(409,"Alcanzaste el máximo diario de puntos.")
+    3:   if referencia and s.scalar(select(TransaccionPuntos.id).where(TransaccionPuntos.usuario_id==usuario_id,TransaccionPuntos.motivo==motivo,TransaccionPuntos.referencia==referencia)):raise HTTPException(409,"Este evento ya fue recompensado.")
+    3:   s.add(TransaccionPuntos(usuario_id=usuario_id,delta=puntos,motivo=motivo,referencia=referencia));s.flush()
+    3:   saldo=s.scalar(select(func.coalesce(func.sum(TransaccionPuntos.delta),0)).where(TransaccionPuntos.usuario_id==usuario_id))
+    3:   return {"usuario_id":usuario_id,"puntos":puntos,"saldo":int(saldo),"motivo":motivo}

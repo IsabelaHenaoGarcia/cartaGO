@@ -1,0 +1,61 @@
+    1: """Motor y sesiones SQLAlchemy."""
+       
+    1: from __future__ import annotations
+       
+    1: import logging
+    1: from collections.abc import Generator
+    1: from pathlib import Path
+       
+    1: from sqlalchemy import create_engine
+    1: from sqlalchemy.engine import make_url
+    1: from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+       
+    1: from app.config import BASE_DIR, DATABASE_URL
+       
+    1: logger = logging.getLogger(__name__)
+       
+       
+    2: class Base(DeclarativeBase):
+    1:     """Base declarativa compartida por los modelos."""
+       
+       
+    1: def _normalizar_url(url_texto: str) -> str:
+           """Resuelve SQLite relativo desde backend, independientemente del cwd."""
+    1:     url = make_url(url_texto)
+    1:     if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
+>>>>>>         return url_texto
+    1:     ruta = url.database
+    1:     if ruta.startswith("file:") or ruta == "":
+>>>>>>         return url_texto
+    1:     ruta_obj = Path(ruta)
+    1:     if not ruta_obj.is_absolute():
+    1:         ruta_obj = BASE_DIR / ruta_obj
+    1:     ruta_obj.parent.mkdir(parents=True, exist_ok=True)
+    1:     return url.set(database=str(ruta_obj.resolve())).render_as_string(hide_password=False)
+       
+       
+    1: _URL_EFECTIVA = _normalizar_url(DATABASE_URL)
+    1: _ES_SQLITE = make_url(_URL_EFECTIVA).get_backend_name() == "sqlite"
+    2: engine = create_engine(
+    1:     _URL_EFECTIVA,
+    1:     connect_args={"check_same_thread": False, "timeout": 30} if _ES_SQLITE else {},
+    1:     pool_pre_ping=True,
+       )
+    1: SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
+       
+       
+    1: def get_db() -> Generator[Session, None, None]:
+           """Dependencia FastAPI: sesión con cierre garantizado."""
+>>>>>>     session = SessionLocal()
+>>>>>>     try:
+>>>>>>         yield session
+           finally:
+>>>>>>         session.close()
+       
+       
+    1: def crear_tablas() -> None:
+           """Crea las tablas declaradas; importar modelos antes de invocarla."""
+>>>>>>     from app import models  # noqa: F401
+       
+>>>>>>     Base.metadata.create_all(bind=engine)
+>>>>>>     logger.info("Tablas verificadas en la base de datos configurada")

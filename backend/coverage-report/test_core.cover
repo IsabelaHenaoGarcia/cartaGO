@@ -1,0 +1,198 @@
+    1: from __future__ import annotations
+       
+    1: from datetime import datetime
+    1: from zoneinfo import ZoneInfo
+       
+    1: import pytest
+    1: from fastapi.testclient import TestClient
+       
+    1: from app.main import app
+    1: from app.services.comodidad import calcular_indice_comodidad
+    1: from app.services import gemini_ai
+    1: from app.services.motor_solar import calcular_posicion_solar
+    1: from app.services.sombras import longitud_sombra
+       
+       
+    1: ZONA_CARTAGO = ZoneInfo("America/Bogota")
+       
+       
+    2: @pytest.fixture
+    2: def clima_service():
+    2:     from app.services import clima
+       
+    2:     clima.limpiar_cache_clima()
+    2:     yield clima
+    2:     clima.limpiar_cache_clima()
+       
+       
+    1: def _clima_diurno(**cambios: object) -> dict[str, object]:
+    4:     clima: dict[str, object] = {
+    4:         "temperature_2m": 31.0,
+    4:         "apparent_temperature": 34.0,
+    4:         "relative_humidity_2m": 65.0,
+    4:         "shortwave_radiation": 760.0,
+    4:         "direct_radiation": 620.0,
+    4:         "diffuse_radiation": 140.0,
+    4:         "direct_normal_irradiance": 700.0,
+    4:         "uv_index": 10.0,
+    4:         "cloud_cover": 15.0,
+    4:         "wind_speed_10m": 4.0,
+    4:         "precipitation": 0.0,
+    4:         "is_day": 1,
+           }
+    4:     clima.update(cambios)
+    4:     return clima
+       
+       
+    1: def test_sol_matutino_esta_al_este_y_el_tardio_al_oeste():
+    1:     manana = calcular_posicion_solar(datetime(2026, 3, 20, 7, 0, tzinfo=ZONA_CARTAGO))
+    1:     tarde = calcular_posicion_solar(datetime(2026, 3, 20, 16, 0, tzinfo=ZONA_CARTAGO))
+       
+    1:     assert manana["elevacion_deg"] > 0
+    1:     assert tarde["elevacion_deg"] > 0
+    1:     assert 0 <= manana["azimut_deg"] < 180
+    1:     assert 180 < tarde["azimut_deg"] <= 360
+       
+       
+    1: def test_mediodia_cerca_del_ecuador_tiene_sol_alto_y_noche_no_proyecta_sombra():
+    1:     mediodia = calcular_posicion_solar(datetime(2026, 3, 20, 12, 0, tzinfo=ZONA_CARTAGO))
+    1:     noche = calcular_posicion_solar(datetime(2026, 3, 20, 23, 0, tzinfo=ZONA_CARTAGO))
+       
+    1:     assert mediodia["elevacion_deg"] > 75
+    1:     assert noche["es_de_noche"] is True
+    1:     assert noche["elevacion_deg"] <= 0
+       
+       
+    1: def test_longitud_de_sombra_es_trigonometrica_y_tiene_tope():
+    1:     assert longitud_sombra(10.0, 45.0, max_m=50.0) == pytest.approx(10.0)
+    1:     assert longitud_sombra(10.0, 1.0, max_m=50.0) == pytest.approx(50.0)
+    1:     assert longitud_sombra(10.0, 0.0, max_m=50.0) == 0.0
+    1:     assert longitud_sombra(10.0, -4.0, max_m=50.0) == 0.0
+       
+       
+    1: def test_calor_y_uv_mayores_no_mejoran_el_indice():
+    1:     clima_normal = _clima_diurno()
+    2:     clima_mas_caliente = _clima_diurno(
+    1:         temperature_2m=38.0,
+    1:         apparent_temperature=43.0,
+    1:         uv_index=12.0,
+    1:         direct_radiation=850.0,
+    1:         shortwave_radiation=950.0,
+           )
+       
+    1:     normal = calcular_indice_comodidad(clima_normal, en_sombra=False)
+    1:     caliente = calcular_indice_comodidad(clima_mas_caliente, en_sombra=False)
+       
+    1:     assert 0 <= normal["indice"] <= 100
+    1:     assert 0 <= caliente["indice"] <= 100
+    1:     assert caliente["indice"] <= normal["indice"]
+    1:     assert isinstance(normal["desglose"], dict)
+       
+       
+    1: def test_sombra_mejora_comodidad_y_reduce_uv_efectiva():
+    1:     clima = _clima_diurno()
+       
+    1:     al_sol = calcular_indice_comodidad(clima, en_sombra=False)
+    1:     a_la_sombra = calcular_indice_comodidad(clima, en_sombra=True)
+       
+    1:     assert a_la_sombra["indice"] >= al_sol["indice"]
+    1:     assert a_la_sombra["uv_efectiva"] < al_sol["uv_efectiva"]
+       
+       
+    1: def test_de_noche_radiacion_y_uv_no_cambian_el_indice():
+    2:     noche_base = _clima_diurno(
+    1:         temperature_2m=24.0,
+    1:         apparent_temperature=24.0,
+    1:         is_day=0,
+    1:         shortwave_radiation=0.0,
+    1:         direct_radiation=0.0,
+    1:         diffuse_radiation=0.0,
+    1:         direct_normal_irradiance=0.0,
+    1:         uv_index=0.0,
+           )
+    3:     noche_con_radiacion_atipica = {
+    1:         **noche_base,
+    1:         "shortwave_radiation": 1000.0,
+    1:         "direct_radiation": 900.0,
+    1:         "diffuse_radiation": 100.0,
+    1:         "direct_normal_irradiance": 950.0,
+    1:         "uv_index": 11.0,
+           }
+       
+    1:     normal = calcular_indice_comodidad(noche_base, en_sombra=False)
+    1:     atipico = calcular_indice_comodidad(noche_con_radiacion_atipica, en_sombra=False)
+       
+    1:     assert normal["indice"] == pytest.approx(atipico["indice"])
+    1:     assert normal["uv_efectiva"] == 0
+    1:     assert atipico["uv_efectiva"] == 0
+       
+       
+    1: def test_clima_sin_red_devuelve_fallback_estimado(monkeypatch: pytest.MonkeyPatch, clima_service):
+    1:     def sin_conexion(_: dict[str, str]) -> dict[str, object]:
+    1:         raise OSError("sin conexión de prueba")
+       
+    1:     monkeypatch.setattr(clima_service, "_consultar_open_meteo", sin_conexion)
+    1:     resultado = clima_service.obtener_clima(datetime(2026, 3, 20, 12, 0, tzinfo=ZONA_CARTAGO))
+       
+    1:     assert resultado["fuente"] == "estimado"
+    1:     assert resultado["es_demo"] is True
+    1:     assert resultado["temperature_2m"] is not None
+    1:     assert resultado["apparent_temperature"] is not None
+       
+    1: def test_clima_cachea_la_misma_hora_sin_repetir_solicitud(monkeypatch: pytest.MonkeyPatch, clima_service):
+    1:     llamadas: list[dict[str, str]] = []
+       
+    1:     def respuesta_open_meteo(params: dict[str, str]) -> dict[str, object]:
+    1:         llamadas.append(params)
+    1:         return {
+    2:             "hourly": {
+    1:                 "time": ["2026-03-20T12:00"],
+    1:                 "temperature_2m": [29.0],
+    1:                 "apparent_temperature": [30.0],
+    1:                 "relative_humidity_2m": [60.0],
+    1:                 "shortwave_radiation": [400.0],
+    1:                 "direct_radiation": [280.0],
+    1:                 "diffuse_radiation": [120.0],
+    1:                 "direct_normal_irradiance": [350.0],
+    1:                 "uv_index": [5.0],
+    1:                 "cloud_cover": [30.0],
+    1:                 "wind_speed_10m": [5.0],
+    1:                 "precipitation": [0.0],
+    1:                 "is_day": [1],
+                   }
+               }
+       
+    1:     monkeypatch.setattr(clima_service, "_consultar_open_meteo", respuesta_open_meteo)
+    1:     instante = datetime(2026, 3, 20, 12, 0, tzinfo=ZONA_CARTAGO)
+    1:     primero = clima_service.obtener_clima(instante)
+    1:     segundo = clima_service.obtener_clima(instante)
+       
+    1:     assert len(llamadas) == 1
+    1:     assert segundo["cache_hit"] is True
+    1:     assert segundo["temperature_2m"] == primero["temperature_2m"]
+       
+       
+    1: def test_endpoint_explicar_usa_fallback_sin_clave(monkeypatch: pytest.MonkeyPatch):
+    1:     monkeypatch.setattr(gemini_ai, "GEMINI_API_KEY", "")
+    2:     with TestClient(app) as cliente:
+    2:         respuesta = cliente.post(
+    1:             "/api/core/explicar",
+    1:             json={
+    1:                 "clima": {"es_demo": True, "apparent_temperature": 29.0},
+    1:                 "resultado": {"indice": 61.5, "categoria": "Calor moderado", "en_sombra": True},
+                   },
+               )
+       
+    1:     assert respuesta.status_code == 200
+    1:     datos = respuesta.json()
+    1:     assert datos["fuente"] == "plantilla"
+    1:     assert datos["es_demo"] is True
+    1:     assert "61.5" in datos["texto"]
+       
+       
+    1: def test_core_rechaza_coordenadas_fuera_de_cartago():
+    2:     with TestClient(app) as cliente:
+    1:         respuesta = cliente.get("/api/core/comodidad", params={"lat": 3.5, "lon": -75.9})
+       
+    1:     assert respuesta.status_code == 422
+       

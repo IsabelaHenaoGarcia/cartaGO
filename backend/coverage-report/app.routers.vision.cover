@@ -1,0 +1,129 @@
+    1: """Recepción, clasificación y consulta de reportes ciudadanos."""
+    1: from __future__ import annotations
+    1: import logging, math, secrets, uuid, subprocess, shutil, tempfile
+    1: from datetime import datetime, timedelta, timezone
+    1: from pathlib import Path
+    1: from typing import Any
+    1: from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
+    1: from sqlalchemy import select, func
+    1: from app import config
+    1: from app.db import SessionLocal
+    1: from app.models import Reporte, Usuario
+    1: from app.services import vision as service
+    1: from app.services.ruteador import invalidar_cache_penalizaciones
+    1: logger=logging.getLogger(__name__)
+    1: router=APIRouter(prefix="/api/vision",tags=["SOMBRA VISION"])
+    1: def dist_m(a,b,c,d):
+>>>>>>  r=6371000; p1,p2=math.radians(a),math.radians(c); dp=math.radians(c-a); dl=math.radians(d-b); x=math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2; return 2*r*math.asin(math.sqrt(x))
+    1: def validar_geo(lat,lon):
+>>>>>>  if not(config.CARTAGO_LAT_MIN<=lat<=config.CARTAGO_LAT_MAX and config.CARTAGO_LON_MIN<=lon<=config.CARTAGO_LON_MAX):raise HTTPException(422,"Las coordenadas deben estar dentro del área de Cartago.")
+    1: def guardar(data,mime,sufijo=""):
+>>>>>>  ext={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","video/mp4":".mp4"}.get(mime)
+>>>>>>  if not ext:raise HTTPException(415,"Formato no permitido; usa JPEG, PNG o WEBP.")
+>>>>>>  root=Path(config.UPLOADS_DIR).resolve(); root.mkdir(parents=True,exist_ok=True); nombre=f"{uuid.uuid4().hex}{sufijo}{ext}"; destino=(root/nombre).resolve()
+>>>>>>  if destino.parent!=root:raise HTTPException(400,"Nombre de archivo inválido.")
+>>>>>>  destino.write_bytes(data); return nombre
+    1: def normalizar_video(data):
+>>>>>>  if len(data)<12 or data[4:8]!=b"ftyp":raise HTTPException(415,"Video MP4 inválido.")
+>>>>>>  ffprobe,ffmpeg=shutil.which("ffprobe"),shutil.which("ffmpeg")
+>>>>>>  if not ffprobe or not ffmpeg:raise HTTPException(503,"Procesamiento de video requiere ffmpeg/ffprobe; envía una imagen por ahora.")
+>>>>>>  with tempfile.TemporaryDirectory() as td:
+>>>>>>   src=Path(td)/"in.mp4";dst=Path(td)/"frame.jpg";src.write_bytes(data)
+>>>>>>   try:
+>>>>>>    dur=float(subprocess.check_output([ffprobe,"-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(src)],timeout=5,text=True).strip())
+>>>>>>    if dur>config.VISION_MAX_VIDEO_SECONDS:raise HTTPException(413,"El video supera los 30 segundos permitidos.")
+>>>>>>    subprocess.run([ffmpeg,"-v","error","-i",str(src),"-frames:v","1","-q:v","3",str(dst)],check=True,timeout=10,capture_output=True)
+>>>>>>    return dst.read_bytes()
+>>>>>>   except HTTPException:raise
+>>>>>>   except Exception as exc:raise HTTPException(415,"No se pudo decodificar el video MP4.") from exc
+    1: def url_archivo(nombre):return f"/uploads/{Path(nombre).name}" if nombre else None
+    1: def serializar(r):return {"id":r.id,"usuario_id":r.usuario_id,"categoria":r.categoria,"urgencia":r.urgencia,"estado":r.estado,"descripcion":r.descripcion,"lat":r.lat,"lon":r.lon,"barrio":r.barrio,"foto_antes":url_archivo(r.foto_antes),"foto_despues":url_archivo(r.foto_despues),"confirmaciones":r.confirmaciones,"prioridad":r.prioridad,"es_demo":r.es_demo,"creado_en":r.creado_en.isoformat() if r.creado_en else None,"resuelto_en":r.resuelto_en.isoformat() if r.resuelto_en else None}
+    1: def asegurar_usuario(session,usuario_id):
+>>>>>>  if usuario_id is None:return None
+>>>>>>  u=session.get(Usuario,usuario_id)
+>>>>>>  if not u:raise HTTPException(404,"No existe el usuario indicado.")
+>>>>>>  return u.id
+    2: @router.post("/reportes",summary="Crea reporte y clasifica evidencia visual")
+    2: async def crear_reporte(lat:float|None=Form(None),lon:float|None=Form(None),descripcion:str|None=Form(None),usuario_id:int|None=Form(None),archivo:UploadFile|None=File(None)):
+>>>>>>  data=b""; mime=None; phash=None; ruta=None
+>>>>>>  if archivo:
+>>>>>>   data=await archivo.read(config.VISION_MAX_UPLOAD_BYTES+1)
+>>>>>>   if len(data)>config.VISION_MAX_UPLOAD_BYTES:raise HTTPException(413,"El archivo supera el máximo de 8 MB.")
+>>>>>>   if len(data)>=12 and data[4:8]==b"ftyp":mime="video/mp4";data=normalizar_video(data);_,phash=service.validar_imagen(data)
+         else:
+>>>>>>    try:mime,phash=service.validar_imagen(data)
+>>>>>>    except ValueError as e:raise HTTPException(415,str(e)) from e
+>>>>>>    if mime not in {"image/jpeg","image/png","image/webp"}:raise HTTPException(415,"Formato de imagen no admitido.")
+>>>>>>   gps=service.extraer_gps(data)
+>>>>>>   if gps:lat,lon=gps
+>>>>>>  if lat is None or lon is None:raise HTTPException(422,"Envía lat/lon o una imagen con coordenadas GPS EXIF.")
+>>>>>>  validar_geo(lat,lon)
+>>>>>>  if not archivo and not descripcion:raise HTTPException(422,"Incluye una imagen o una descripción del problema.")
+>>>>>>  clasif=service.clasificar_imagen(data) if data else {"foto_valida":True,"categoria":"otro","urgencia":"baja","descripcion":descripcion or "","confianza":0,"motivo_urgencia":"Reporte sin imagen; pendiente de revisión.","fuente":"pendiente_clasificacion","es_demo":False}
+>>>>>>  if not clasif["foto_valida"] or clasif["categoria"]=="no_aplica":raise HTTPException(422,"La imagen no muestra un problema urbano reportable.")
+>>>>>>  if clasif["confianza"]<config.VISION_LOW_CONFIDENCE:clasif.update(categoria="otro",urgencia="baja",descripcion="Pendiente de clasificación; requiere revisión.")
+>>>>>>  categoria=clasif["categoria"]; path=guardar(data,mime) if data else None
+>>>>>>  try:
+>>>>>>   with SessionLocal.begin() as s:
+>>>>>>    uid=asegurar_usuario(s,usuario_id)
+>>>>>>    if phash and s.scalar(select(Reporte.id).where(Reporte.hash_imagen==phash,Reporte.estado!="resuelto")):raise HTTPException(409,"Esta imagen ya fue utilizada en un reporte abierto.")
+>>>>>>    existentes=s.scalars(select(Reporte).where(Reporte.estado.in_(("pendiente","en_proceso")),Reporte.categoria==categoria)).all()
+>>>>>>    dup=next((r for r in existentes if dist_m(lat,lon,r.lat,r.lon)<config.VISION_REPORT_DUPLICATE_RADIUS_M),None)
+>>>>>>    if dup:
+>>>>>>     dup.confirmaciones=(dup.confirmaciones or 0)+1; dup.prioridad=(dup.prioridad or 0)+1; s.flush(); salida={**serializar(dup),"duplicado":True,"clasificacion":clasif,"puntos_otorgados":0}
+          else:
+>>>>>>     r=Reporte(usuario_id=uid,categoria=categoria,urgencia=clasif["urgencia"],estado="pendiente",descripcion=(descripcion or clasif["descripcion"]),lat=lat,lon=lon,foto_antes=path,hash_imagen=phash,confirmaciones=0,prioridad=1,es_demo=False)
+>>>>>>     s.add(r);s.flush(); salida={**serializar(r),"duplicado":False,"clasificacion":clasif,"puntos_otorgados":0,"recompensa_habilitada":False}
+>>>>>>  except Exception:
+>>>>>>   if path:
+>>>>>>    try:(Path(config.UPLOADS_DIR)/path).unlink(missing_ok=True)
+>>>>>>    except OSError:logger.exception("No se pudo limpiar evidencia huérfana")
+>>>>>>   raise
+>>>>>>  invalidar_cache_penalizaciones(); return salida
+    2: @router.post("/reportes/{reporte_id}/resolucion",summary="Adjunta evidencia después y verifica reparación")
+    2: async def resolver(reporte_id:int,archivo:UploadFile=File(...)):
+>>>>>>  data=await archivo.read(config.VISION_MAX_UPLOAD_BYTES+1)
+>>>>>>  if len(data)>config.VISION_MAX_UPLOAD_BYTES:raise HTTPException(413,"El archivo supera el máximo de 8 MB.")
+>>>>>>  try:mime,_=service.validar_imagen(data)
+>>>>>>  except ValueError as e:raise HTTPException(415,str(e)) from e
+>>>>>>  if not mime.startswith("image/"):raise HTTPException(415,"Adjunta una imagen válida.")
+>>>>>>  with SessionLocal() as s:r=s.get(Reporte,reporte_id); antes=(Path(config.UPLOADS_DIR)/r.foto_antes).read_bytes() if r and r.foto_antes else None
+>>>>>>  if not r:raise HTTPException(404,"Reporte no encontrado.")
+>>>>>>  verif=service.verificar_reparacion(antes,data) if antes else {"reparado":False,"confianza":0,"descripcion":"No hay evidencia inicial para comparar.","fuente":"pendiente_verificacion"}
+>>>>>>  path=guardar(data,mime,"_despues")
+>>>>>>  with SessionLocal.begin() as s:
+>>>>>>   r=s.get(Reporte,reporte_id); r.foto_despues=path
+>>>>>>   aceptada=bool(verif.get("reparado") and verif.get("confianza",0)>=config.VISION_LOW_CONFIDENCE)
+>>>>>>   if aceptada:r.estado="resuelto";r.resuelto_en=datetime.now(timezone.utc)
+>>>>>>   salida={**serializar(r),"verificacion":verif,"resolucion_verificada":aceptada}
+>>>>>>  invalidar_cache_penalizaciones();return salida
+    2: @router.get("/reportes",summary="Lista reportes con filtros y paginación")
+    2: def listar(estado:str|None=None,categoria:str|None=None,barrio:str|None=None,bbox:str|None=None,limite:int=Query(50,ge=1,le=200),offset:int=Query(0,ge=0)):
+>>>>>>  q=select(Reporte)
+>>>>>>  if estado:q=q.where(Reporte.estado==estado)
+>>>>>>  if categoria:q=q.where(Reporte.categoria==categoria)
+>>>>>>  if barrio:q=q.where(Reporte.barrio.ilike(f"%{barrio}%"))
+>>>>>>  if bbox:
+>>>>>>   try:a,b,c,d=[float(x) for x in bbox.split(",")]
+>>>>>>   except Exception:raise HTTPException(422,"bbox usa min_lon,min_lat,max_lon,max_lat.")
+>>>>>>   if a>=c or b>=d:raise HTTPException(422,"bbox requiere límites crecientes.")
+>>>>>>   q=q.where(Reporte.lon.between(a,c),Reporte.lat.between(b,d))
+>>>>>>  with SessionLocal() as s:return {"total":s.scalar(select(func.count()).select_from(q.subquery())),"resultados":[serializar(r) for r in s.scalars(q.order_by(Reporte.creado_en.desc()).offset(offset).limit(limite)).all()],"limite":limite,"offset":offset}
+    2: @router.get("/reportes/{reporte_id}",summary="Obtiene un reporte")
+    2: def detalle(reporte_id:int):
+>>>>>>  with SessionLocal() as s:r=s.get(Reporte,reporte_id)
+>>>>>>  if not r:raise HTTPException(404,"Reporte no encontrado.")
+>>>>>>  return serializar(r)
+    2: @router.patch("/reportes/{reporte_id}/estado",summary="Actualiza estado administrativo")
+    2: def cambiar_estado(reporte_id:int,estado:str=Form(...),x_admin_token:str|None=Header(None)):
+>>>>>>  if not config.VISION_ADMIN_TOKEN or not secrets.compare_digest(x_admin_token or "",config.VISION_ADMIN_TOKEN):raise HTTPException(403,"Token administrativo inválido.")
+>>>>>>  if estado not in {"pendiente","en_proceso","resuelto"}:raise HTTPException(422,"Estado no válido.")
+>>>>>>  with SessionLocal.begin() as s:
+>>>>>>   r=s.get(Reporte,reporte_id)
+>>>>>>   if not r:raise HTTPException(404,"Reporte no encontrado.")
+>>>>>>   r.estado=estado;r.resuelto_en=datetime.now(timezone.utc) if estado=="resuelto" else None;s.flush();salida=serializar(r)
+>>>>>>  invalidar_cache_penalizaciones();return salida
+    1: def otorgar_puntos(usuario:int|Usuario,motivo:str,referencia:str|None=None)->None:
+        """Gancho reservado al Módulo 5; Vision aún no acredita puntos."""
+>>>>>>  from app.services.puntos import otorgar_puntos as acreditar
+>>>>>>  acreditar(int(getattr(usuario,"id",usuario)),motivo,referencia)

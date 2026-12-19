@@ -1,0 +1,67 @@
+    1: """Clasificación de evidencias ciudadanas con Gemini Vision y fallback seguro."""
+    1: from __future__ import annotations
+    1: import hashlib, io, logging, time
+    1: from typing import Any
+    1: from PIL import Image, ImageOps
+    1: from pydantic import BaseModel, Field
+    1: from app import config
+    1: logger=logging.getLogger(__name__)
+    2: class ClasificacionVision(BaseModel):
+    1:     foto_valida: bool
+    1:     categoria: str=Field(pattern="^(bache|alumbrado|basura|arbolado|otro|no_aplica)$")
+    1:     urgencia: str=Field(pattern="^(baja|media|alta|critica)$")
+    1:     descripcion: str=Field(max_length=500)
+    1:     confianza: float=Field(ge=0,le=1)
+    1:     motivo_urgencia: str=Field(max_length=300)
+    2: class VerificacionResolucion(BaseModel):
+    1:     reparado: bool
+    1:     confianza: float=Field(ge=0,le=1)
+    1:     descripcion: str=Field(max_length=400)
+    1: def validar_imagen(data:bytes)->tuple[str,str]:
+>>>>>>     try:
+>>>>>>         with Image.open(io.BytesIO(data)) as im: im.verify()
+>>>>>>         with Image.open(io.BytesIO(data)) as im:
+>>>>>>             mime=Image.MIME.get(im.format,"image/jpeg"); im=ImageOps.exif_transpose(im).convert("L").resize((9,8)); px=list(im.tobytes()); bits=[px[y*9+x]>px[y*9+x+1] for y in range(8) for x in range(8)]; h=0
+>>>>>>             for bit in bits:h=(h<<1)|int(bit)
+>>>>>>         return mime,f"{h:016x}"
+>>>>>>     except Exception as exc: raise ValueError("El archivo no es una imagen válida o está dañado.") from exc
+    1: def extraer_gps(data:bytes)->tuple[float,float]|None:
+>>>>>>     try:
+>>>>>>         with Image.open(io.BytesIO(data)) as im:
+>>>>>>             ex=im.getexif(); gps=ex.get_ifd(34853) if hasattr(ex,"get_ifd") else ex.get(34853)
+>>>>>>             if not gps:return None
+>>>>>>             def dms(v):return float(v[0])+float(v[1])/60+float(v[2])/3600
+>>>>>>             lat,lon=dms(gps[2]),dms(gps[4]); return (-lat if gps.get(1)=="S" else lat,-lon if gps.get(3)=="W" else lon)
+>>>>>>     except Exception:return None
+    2: def _fallback(motivo):return {"foto_valida":True,"categoria":"otro","urgencia":"baja","descripcion":"Pendiente de clasificación automática; requiere revisión.","confianza":0.0,"motivo_urgencia":motivo,"fuente":"pendiente_clasificacion","es_demo":False}
+    1: def clasificar_imagen(data:bytes)->dict[str,Any]:
+    2:     if not config.GEMINI_API_KEY:return _fallback("No hay clave Gemini configurada.")
+    1:     from google import genai
+    1:     from google.genai import types
+    1:     client=genai.Client(api_key=config.GEMINI_API_KEY,http_options=types.HttpOptions(timeout=config.GEMINI_TIMEOUT_SECONDS*1000))
+    1:     prompt="Clasifica la imagen de un problema urbano. JSON: foto_valida,categoria bache/alumbrado/basura/arbolado/otro/no_aplica,urgencia baja/media/alta/critica,descripcion,confianza 0..1,motivo_urgencia. No inventes contexto."
+    1:     try:
+    1:         for n in range(config.GEMINI_RETRIES+1):
+    1:             try:
+    1:                 r=client.models.generate_content(model=config.GEMINI_MODEL,contents=[prompt,types.Part.from_bytes(data=data,mime_type="image/jpeg")],config=types.GenerateContentConfig(response_mime_type="application/json",response_schema=ClasificacionVision,temperature=.1))
+    1:                 return {**ClasificacionVision.model_validate_json(r.text or "").model_dump(),"fuente":"gemini","es_demo":False}
+>>>>>>             except Exception:
+>>>>>>                 if n==config.GEMINI_RETRIES:raise
+>>>>>>                 time.sleep(.5*2**n)
+>>>>>>     except Exception:logger.exception("Falló Gemini Vision"); return _fallback("Gemini no está disponible.")
+           finally:
+    1:         close=getattr(client,"close",None)
+    1:         if callable(close):close()
+    1: def verificar_reparacion(antes:bytes,despues:bytes)->dict[str,Any]:
+>>>>>>     if not config.GEMINI_API_KEY:return {"reparado":False,"confianza":0.0,"descripcion":"Verificación pendiente: Gemini no está configurado.","fuente":"pendiente_verificacion"}
+>>>>>>     from google import genai
+>>>>>>     from google.genai import types
+>>>>>>     client=genai.Client(api_key=config.GEMINI_API_KEY,http_options=types.HttpOptions(timeout=config.GEMINI_TIMEOUT_SECONDS*1000))
+>>>>>>     try:
+>>>>>>         r=client.models.generate_content(model=config.GEMINI_MODEL,contents=["Compara antes y después. JSON reparado,confianza,descripcion; decide solo según evidencia visible.",types.Part.from_bytes(data=antes,mime_type="image/jpeg"),types.Part.from_bytes(data=despues,mime_type="image/jpeg")],config=types.GenerateContentConfig(response_mime_type="application/json",response_schema=VerificacionResolucion,temperature=.1))
+>>>>>>         return {**VerificacionResolucion.model_validate_json(r.text or "").model_dump(),"fuente":"gemini"}
+>>>>>>     except Exception:logger.exception("Falló verificación visual");return {"reparado":False,"confianza":0.0,"descripcion":"Verificación pendiente por indisponibilidad.","fuente":"pendiente_verificacion"}
+           finally:
+>>>>>>         close=getattr(client,"close",None)
+>>>>>>         if callable(close):close()
+    1: def hash_archivo(data:bytes)->str:return hashlib.sha256(data).hexdigest()

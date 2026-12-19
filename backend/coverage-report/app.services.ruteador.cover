@@ -1,0 +1,691 @@
+    1: """Enrutamiento urbano multimodal para SOMBRA MOVE.
+       
+       Los grafos son locales y dirigidos como los entrega OSMnx. Los costes se
+       calculan en Python a partir de tiempo, sombras, iluminación y reportes activos;
+       los reportes nunca se convierten en restricciones duras para que una incidencia
+       aislada no desconecte artificialmente la red.
+       """
+       
+    1: from __future__ import annotations
+       
+    1: import logging
+    1: import math
+    1: import threading
+    1: from dataclasses import dataclass
+    1: from datetime import datetime, timedelta
+    1: from pathlib import Path
+    1: from typing import Any, Iterable
+    1: from zoneinfo import ZoneInfo
+       
+    1: import networkx as nx
+    1: import osmnx as ox
+    1: from pyproj import Transformer
+    1: from shapely.geometry import LineString, Point, shape
+    1: from shapely.strtree import STRtree
+    1: from sqlalchemy import select
+       
+    1: from app import config
+    1: from app.db import SessionLocal
+    1: from app.models import Barrio, MarcaAliada, Reporte, SitioTuristico
+    1: from app.services.clima import obtener_clima
+    1: from app.services.comodidad import calcular_indice_comodidad
+    1: from app.services.sombras import fraccion_sombra_por_arista
+       
+    1: logger = logging.getLogger(__name__)
+    1: ZONA_CARTAGO = ZoneInfo("America/Bogota")
+    1: _A_UTM = Transformer.from_crs("EPSG:4326", "EPSG:32618", always_xy=True).transform
+       
+    1: PRESETS = {"rapida": 0.0, "equilibrada": 0.5, "fresca": 0.9, "segura": 0.9}
+    1: MODOS = {"peaton", "moto", "carro"}
+    1: _GRAFOS: dict[str, nx.MultiDiGraph] = {}
+    1: _LOCK_GRAFOS = threading.RLock()
+    1: _LOCK_PENALIZACIONES = threading.RLock()
+    1: _PENALIZACIONES: dict[tuple[str, int, int], dict[tuple[Any, Any, Any], list[dict[str, Any]]]] = {}
+    1: _MAX_CACHES = 8
+    1: _MAX_SNAP_METROS = 450.0
+       
+       
+    3: @dataclass(frozen=True)
+    2: class PuntoMOVE:
+    1:     """Punto WGS84 aceptado por el enrutador."""
+       
+    1:     lat: float
+    1:     lon: float
+    1:     nombre: str | None = None
+       
+       
+    1: def _config(nombre: str, defecto: Any) -> Any:
+>>>>>>     return getattr(config, nombre, defecto)
+       
+       
+    1: def _validar_punto(punto: PuntoMOVE) -> None:
+>>>>>>     lat_min = float(_config("CARTAGO_LAT_MIN", 4.60))
+>>>>>>     lat_max = float(_config("CARTAGO_LAT_MAX", 4.90))
+>>>>>>     lon_min = float(_config("CARTAGO_LON_MIN", -76.05))
+>>>>>>     lon_max = float(_config("CARTAGO_LON_MAX", -75.75))
+>>>>>>     if not (math.isfinite(punto.lat) and math.isfinite(punto.lon)):
+>>>>>>         raise ValueError("Las coordenadas deben ser valores numéricos finitos.")
+>>>>>>     if not lat_min <= punto.lat <= lat_max or not lon_min <= punto.lon <= lon_max:
+>>>>>>         raise ValueError("El punto está fuera del área de Cartago.")
+       
+       
+    1: def _instante_local(valor: datetime | str | None) -> datetime:
+>>>>>>     if valor is None:
+>>>>>>         actual = datetime.now(ZONA_CARTAGO)
+>>>>>>         return actual.replace(minute=0, second=0, microsecond=0)
+>>>>>>     if isinstance(valor, str):
+>>>>>>         texto = valor.strip()
+>>>>>>         try:
+>>>>>>             if len(texto) == 5 and texto[2] == ":":
+>>>>>>                 hora, minuto = (int(parte) for parte in texto.split(":"))
+>>>>>>                 ahora = datetime.now(ZONA_CARTAGO)
+>>>>>>                 valor = ahora.replace(hour=hora, minute=minuto, second=0, microsecond=0)
+                   else:
+>>>>>>                 valor = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+>>>>>>         except (ValueError, TypeError) as exc:
+>>>>>>             raise ValueError("La hora debe ser HH:MM local o una fecha ISO 8601 válida.") from exc
+>>>>>>     if not isinstance(valor, datetime):
+>>>>>>         raise ValueError("La hora debe ser HH:MM local o una fecha ISO 8601 válida.")
+>>>>>>     if valor.tzinfo is None:
+>>>>>>         valor = valor.replace(tzinfo=ZONA_CARTAGO)
+           else:
+>>>>>>         valor = valor.astimezone(ZONA_CARTAGO)
+>>>>>>     return valor.replace(second=0, microsecond=0)
+       
+       
+    1: def _cargar_grafo(modo: str) -> nx.MultiDiGraph:
+>>>>>>     tipo = "walk" if modo == "peaton" else "drive"
+>>>>>>     with _LOCK_GRAFOS:
+>>>>>>         existente = _GRAFOS.get(tipo)
+>>>>>>         if existente is not None:
+>>>>>>             return existente
+>>>>>>         archivo = Path(config.DATA_DIR) / f"cartago_grafo_{tipo}.graphml"
+>>>>>>         if not archivo.is_file():
+>>>>>>             raise RuntimeError(f"No está disponible el grafo {tipo} de Cartago; ejecuta el seed de datos.")
+>>>>>>         try:
+>>>>>>             grafo = ox.load_graphml(filepath=archivo)
+>>>>>>         except Exception as exc:
+>>>>>>             logger.exception("No se pudo cargar el grafo local %s", archivo)
+>>>>>>             raise RuntimeError(f"No se pudo leer el grafo {tipo} de Cartago.") from exc
+>>>>>>         if grafo.number_of_nodes() == 0 or grafo.number_of_edges() == 0:
+>>>>>>             raise RuntimeError(f"El grafo {tipo} de Cartago no contiene calles utilizables.")
+>>>>>>         if not grafo.is_directed():
+>>>>>>             grafo = nx.MultiDiGraph(grafo)
+>>>>>>         _GRAFOS[tipo] = grafo
+>>>>>>         return grafo
+       
+       
+    1: def _distancia_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+>>>>>>     radio = 6_371_000.0
+>>>>>>     phi1, phi2 = math.radians(lat1), math.radians(lat2)
+>>>>>>     dphi, dlambda = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+>>>>>>     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+>>>>>>     return 2 * radio * math.asin(math.sqrt(min(1.0, a)))
+       
+       
+    1: def _ajustar_nodo(grafo: nx.MultiDiGraph, punto: PuntoMOVE) -> tuple[Any, float]:
+>>>>>>     try:
+>>>>>>         nodo = ox.distance.nearest_nodes(grafo, X=punto.lon, Y=punto.lat)
+>>>>>>     except Exception as exc:
+>>>>>>         logger.exception("Falló el ajuste al nodo más cercano")
+>>>>>>         raise ValueError("No se encontró una vía cercana para este punto.") from exc
+>>>>>>     datos = grafo.nodes[nodo]
+>>>>>>     distancia = _distancia_m(punto.lat, punto.lon, float(datos["y"]), float(datos["x"]))
+>>>>>>     maximo = float(_config("MOVE_MAX_SNAP_DISTANCE_M", _MAX_SNAP_METROS))
+>>>>>>     if distancia > maximo:
+>>>>>>         raise ValueError(f"El punto queda a {distancia:.0f} m de la vía más cercana; máximo permitido: {maximo:.0f} m.")
+>>>>>>     return nodo, distancia
+       
+       
+    1: def _valor_tag(valor: Any) -> str:
+>>>>>>     if isinstance(valor, (list, tuple, set)):
+>>>>>>         return str(next(iter(valor), ""))
+>>>>>>     return str(valor or "")
+       
+       
+    1: def _velocidad_kmh(atributos: dict[str, Any], modo: str) -> float:
+>>>>>>     if modo == "peaton":
+>>>>>>         return float(_config("MOVE_SPEED_PEATON_KMH", 4.8))
+>>>>>>     por_via = _config(
+>>>>>>         "MOVE_SPEEDS_KMH",
+>>>>>>         {"motorway": 55, "trunk": 45, "primary": 35, "secondary": 30, "tertiary": 25, "residential": 20, "unclassified": 18, "service": 12, "living_street": 10},
+           )
+>>>>>>     highway = _valor_tag(atributos.get("highway", "residential")).split(",")[0]
+>>>>>>     if highway in {"footway", "pedestrian", "steps", "path", "cycleway", "track"}:
+>>>>>>         highway = "residential"
+>>>>>>     try:
+>>>>>>         return max(5.0, float(por_via.get(highway, por_via.get("default", 20))))
+>>>>>>     except (AttributeError, TypeError, ValueError):
+>>>>>>         return 20.0
+       
+       
+    1: def _iluminado(atributos: dict[str, Any]) -> bool | None:
+>>>>>>     valor = _valor_tag(atributos.get("lit", "")).strip().lower()
+>>>>>>     if valor in {"yes", "true", "1", "24/7", "automatic", "sunset-sunrise"}:
+>>>>>>         return True
+>>>>>>     if valor in {"no", "false", "0"}:
+>>>>>>         return False
+>>>>>>     return None
+       
+       
+    1: def _aristas(grafo: nx.MultiDiGraph) -> Iterable[tuple[Any, Any, Any, dict[str, Any]]]:
+>>>>>>     return grafo.edges(keys=True, data=True) if grafo.is_multigraph() else ((u, v, 0, d) for u, v, d in grafo.edges(data=True))
+       
+       
+    1: def _linea_arista(grafo: nx.MultiDiGraph, u: Any, v: Any, datos: dict[str, Any]) -> LineString:
+>>>>>>     geometria = datos.get("geometry")
+>>>>>>     if geometria is not None and not geometria.is_empty:
+>>>>>>         return geometria
+>>>>>>     return LineString([(float(grafo.nodes[u]["x"]), float(grafo.nodes[u]["y"])), (float(grafo.nodes[v]["x"]), float(grafo.nodes[v]["y"]))])
+       
+       
+    1: def _urgencia_factor(valor: Any) -> float:
+>>>>>>     valores = _config("MOVE_REPORT_URGENCY_WEIGHTS", {"baja": 0.25, "media": 0.5, "alta": 0.8, "critica": 1.0})
+>>>>>>     return float(valores.get(str(valor or "media").lower(), 0.5))
+       
+       
+    1: def _cargar_penalizaciones(grafo: nx.MultiDiGraph, tipo_grafo: str) -> dict[tuple[Any, Any, Any], list[dict[str, Any]]]:
+>>>>>>     clave = (tipo_grafo, id(grafo), grafo.number_of_edges())
+>>>>>>     with _LOCK_PENALIZACIONES:
+>>>>>>         cache = _PENALIZACIONES.get(clave)
+>>>>>>         if cache is not None:
+>>>>>>             return cache
+>>>>>>         with SessionLocal() as session:
+>>>>>>             reportes = session.scalars(
+>>>>>>                 select(Reporte).where(Reporte.estado.in_(("pendiente", "en_proceso")))
+>>>>>>             ).all()
+>>>>>>             datos_reportes = [
+>>>>>>                 {
+>>>>>>                     "id": r.id,
+>>>>>>                     "categoria": r.categoria,
+>>>>>>                     "urgencia": r.urgencia,
+>>>>>>                     "estado": r.estado,
+>>>>>>                     "confirmaciones": int(r.confirmaciones or 0),
+>>>>>>                     "descripcion": r.descripcion or "",
+>>>>>>                     "lat": float(r.lat),
+>>>>>>                     "lon": float(r.lon),
+>>>>>>                     "es_demo": bool(r.es_demo),
+>>>>>>                     "factor": _urgencia_factor(r.urgencia) * (1.0 + min(5, int(r.confirmaciones or 0)) * 0.15),
+                       }
+>>>>>>                 for r in reportes
+                   ]
+>>>>>>         aristas = list(_aristas(grafo))
+>>>>>>         geometries = [_linea_arista(grafo, u, v, d) for u, v, _k, d in aristas]
+>>>>>>         from shapely.ops import transform as transform_geometry
+       
+>>>>>>         a_utm = [transform_geometry(_A_UTM, geom) for geom in geometries]
+>>>>>>         indice = STRtree(a_utm) if a_utm else None
+>>>>>>         salida: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
+>>>>>>         max_dist = float(_config("MOVE_MAX_REPORT_DISTANCE_M", 25.0))
+>>>>>>         if indice is not None:
+>>>>>>             for reporte in datos_reportes:
+>>>>>>                 indice_categoria = str(reporte["categoria"]).lower()
+>>>>>>                 if indice_categoria not in {"bache", "alumbrado", "hueco", "iluminado", "iluminacion", "alumbrado_dañado", "alumbrado_danado"}:
+>>>>>>                     continue
+>>>>>>                 punto = transform_geometry(_A_UTM, Point(reporte["lon"], reporte["lat"]))
+>>>>>>                 try:
+>>>>>>                     candidatos = indice.query(punto.buffer(max_dist), predicate="intersects")
+>>>>>>                 except TypeError:
+>>>>>>                     candidatos = indice.query(punto.buffer(max_dist))
+>>>>>>                 distancias = [(int(idx), float(a_utm[int(idx)].distance(punto))) for idx in candidatos]
+>>>>>>                 cercanas = [(n, d) for n, d in distancias if d <= max_dist]
+>>>>>>                 if not cercanas:
+>>>>>>                     continue
+>>>>>>                 distancia_minima = min(d for _n, d in cercanas)
+                       # Un reporte se asigna a una arista física más cercana. Si esa
+                       # calle está representada en ambos sentidos, penaliza ambas
+                       # direcciones equivalentes, sin extenderse a calles paralelas.
+>>>>>>                 seleccionadas = [n for n, d in cercanas if d <= distancia_minima + 0.25]
+>>>>>>                 base_seleccionada = list(seleccionadas)
+>>>>>>                 extremos = {(aristas[n][0], aristas[n][1]) for n in base_seleccionada}
+>>>>>>                 for n, d in cercanas:
+>>>>>>                     u0, v0, _k0, _attrs0 = aristas[n]
+>>>>>>                     if d <= distancia_minima + 0.25 and (v0, u0) in extremos:
+>>>>>>                         seleccionadas.append(n)
+>>>>>>                 for n in set(seleccionadas):
+>>>>>>                     u, v, key_edge, _ = aristas[n]
+>>>>>>                     entrada = {
+>>>>>>                         "id": reporte["id"],
+>>>>>>                         "categoria": indice_categoria,
+>>>>>>                         "urgencia": reporte["urgencia"],
+>>>>>>                         "estado": reporte["estado"],
+>>>>>>                         "confirmaciones": reporte["confirmaciones"],
+>>>>>>                         "descripcion": reporte["descripcion"],
+>>>>>>                         "factor": reporte["factor"],
+>>>>>>                         "es_demo": reporte["es_demo"],
+>>>>>>                         "distancia_m": round(float(a_utm[n].distance(punto)), 1),
+                           }
+>>>>>>                     salida.setdefault((u, v, key_edge), []).append(entrada)
+>>>>>>         while len(_PENALIZACIONES) >= _MAX_CACHES:
+>>>>>>             _PENALIZACIONES.pop(next(iter(_PENALIZACIONES)))
+>>>>>>         _PENALIZACIONES[clave] = salida
+>>>>>>         return salida
+       
+       
+    1: def invalidar_cache_penalizaciones() -> None:
+           """Vacía el mapa de incidencias; lo invocará VISION al cambiar reportes."""
+>>>>>>     with _LOCK_PENALIZACIONES:
+>>>>>>         _PENALIZACIONES.clear()
+       
+       
+    1: def _clave_arista(u: Any, v: Any, key: Any, es_multi: bool) -> tuple[Any, Any, Any]:
+>>>>>>     return u, v, key if es_multi else 0
+       
+       
+    1: def _penalizacion(incidencias: list[dict[str, Any]], modo: str) -> tuple[float, bool, list[dict[str, Any]]]:
+>>>>>>     usa_bache = modo in {"moto", "carro"}
+>>>>>>     relevantes = [
+>>>>>>         r for r in incidencias
+>>>>>>         if (usa_bache and r["categoria"] in {"bache", "hueco"})
+>>>>>>         or (modo == "peaton" and r["categoria"].startswith("alumbrado"))
+>>>>>>         or (modo == "peaton" and r["categoria"] in {"iluminado", "iluminacion"})
+           ]
+>>>>>>     factor = max((float(r["factor"]) for r in relevantes), default=0.0)
+>>>>>>     return factor, any(bool(r["es_demo"]) for r in relevantes), relevantes
+       
+       
+    1: def _normalizar_preferencia(preferencia: float | None, preset: str | None) -> float:
+>>>>>>     if preset is not None:
+>>>>>>         nombre = preset.strip().lower()
+>>>>>>         if nombre not in PRESETS:
+>>>>>>             raise ValueError("El preset debe ser rapida, equilibrada, fresca o segura.")
+>>>>>>         return float(PRESETS[nombre])
+>>>>>>     valor = 0.5 if preferencia is None else float(preferencia)
+>>>>>>     if not math.isfinite(valor) or not 0 <= valor <= 1:
+>>>>>>         raise ValueError("La preferencia debe estar entre 0 y 1.")
+>>>>>>     return valor
+       
+       
+    1: def _tiempo_base_segundos(distancia: float, atributos: dict[str, Any], modo: str) -> float:
+>>>>>>     velocidad = _velocidad_kmh(atributos, modo)
+>>>>>>     return max(0.01, distancia / (velocidad * 1000 / 3600))
+       
+       
+    1: def _pesos_red(
+           grafo: nx.MultiDiGraph,
+           modo: str,
+           preferencia: float,
+           noche: bool,
+           sombras: dict[tuple[Any, Any, Any], float],
+           penalizaciones: dict[tuple[Any, Any, Any], list[dict[str, Any]]],
+           factor_hora: float,
+           *,
+    1:     fuerza_segura: bool = False,
+       ):
+>>>>>>     def peso(u: Any, v: Any, datos: dict[Any, dict[str, Any]]) -> float:
+>>>>>>         mejor = math.inf
+>>>>>>         es_multi = grafo.is_multigraph()
+>>>>>>         items = datos.items() if es_multi else [(0, datos)]
+>>>>>>         for key_edge, attrs in items:
+>>>>>>             largo = float(attrs.get("length", 1.0))
+>>>>>>             base = _tiempo_base_segundos(largo, attrs, modo)
+>>>>>>             if preferencia <= 0 and not fuerza_segura:
+>>>>>>                 costo = base
+                   else:
+>>>>>>                 p = 1.0 if fuerza_segura else preferencia
+>>>>>>                 incidence = penalizaciones.get(_clave_arista(u, v, key_edge, es_multi), [])
+>>>>>>                 factor_riesgo, _demo, relevantes = _penalizacion(incidence, modo)
+>>>>>>                 sombra = max(0.0, min(1.0, float(sombras.get(_clave_arista(u, v, key_edge, es_multi), 0.0))))
+>>>>>>                 costo = base
+>>>>>>                 if modo == "peaton" and not noche:
+>>>>>>                     peso_sol = float(_config("MOVE_SUN_PENALTY", 2.2)) * max(0.0, min(1.0, factor_hora))
+>>>>>>                     costo *= 1.0 + p * peso_sol * (1.0 - sombra)
+>>>>>>                 elif modo == "peaton" and noche:
+>>>>>>                     oscuridad = _iluminado(attrs)
+>>>>>>                     penal_oscuridad = float(_config("MOVE_DARKNESS_PENALTY", 2.5))
+>>>>>>                     costo *= 1.0 + p * penal_oscuridad * (1.0 if oscuridad is False else 0.5 if oscuridad is None else 0.0)
+>>>>>>                 elif modo in {"moto", "carro"} and factor_riesgo > 0:
+>>>>>>                     penalty = float(_config("MOVE_POTHOLE_PENALTY", 8.0)) * min(1.0, factor_riesgo)
+>>>>>>                     costo *= 1.0 + p * penalty
+>>>>>>                 if modo == "peaton" and noche and relevantes:
+>>>>>>                     peso_falla_luz = float(_config("MOVE_LIGHTING_FAILURE_PENALTY", 5.0))
+>>>>>>                     costo *= 1.0 + min(2.0, factor_riesgo) * p * peso_falla_luz
+>>>>>>             mejor = min(mejor, costo)
+>>>>>>         return mejor
+>>>>>>     return peso
+       
+       
+    1: def _resolver_camino(grafo: nx.MultiDiGraph, inicio: Any, fin: Any, peso: Any) -> list[Any]:
+>>>>>>     if inicio == fin:
+>>>>>>         return [inicio]
+>>>>>>     try:
+>>>>>>         return nx.shortest_path(grafo, inicio, fin, weight=peso, method="dijkstra")
+>>>>>>     except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
+>>>>>>         raise ValueError("No existe una ruta conectada entre los puntos seleccionados para este modo.") from exc
+       
+       
+    1: def _seleccionar_arista(
+           grafo: nx.MultiDiGraph,
+           u: Any,
+           v: Any,
+           modo: str,
+           preferencia: float,
+           noche: bool,
+           sombras: dict[tuple[Any, Any, Any], float],
+           penalizaciones: dict[tuple[Any, Any, Any], list[dict[str, Any]]],
+           factor_hora: float,
+    1:     fuerza_segura: bool = False,
+       ) -> tuple[Any, dict[str, Any]]:
+>>>>>>     datos = grafo.get_edge_data(u, v) or {}
+>>>>>>     candidatos = datos.items() if grafo.is_multigraph() else [(0, datos)]
+>>>>>>     peso = _pesos_red(grafo, modo, preferencia, noche, sombras, penalizaciones, factor_hora, fuerza_segura=fuerza_segura)
+>>>>>>     elegida = min(candidatos, key=lambda kv: peso(u, v, {kv[0]: kv[1]}))
+>>>>>>     return elegida[0], elegida[1]
+       
+       
+    1: def _muestra_geometria(grafo: nx.MultiDiGraph, u: Any, v: Any, attrs: dict[str, Any]) -> list[list[float]]:
+>>>>>>     geom = attrs.get("geometry")
+>>>>>>     if geom is not None and not geom.is_empty:
+>>>>>>         return [[float(coordenada[0]), float(coordenada[1])] for coordenada in geom.coords]
+>>>>>>     return [[float(grafo.nodes[u]["x"]), float(grafo.nodes[u]["y"])], [float(grafo.nodes[v]["x"]), float(grafo.nodes[v]["y"])]]
+       
+       
+    1: def _nombre_calle(attrs: dict[str, Any]) -> str:
+>>>>>>     return _valor_tag(attrs.get("name", "vía sin nombre")) or "vía sin nombre"
+       
+       
+    1: def _pasos(segmentos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+>>>>>>     pasos: list[dict[str, Any]] = []
+>>>>>>     for seg in segmentos:
+>>>>>>         nombre = seg["nombre"]
+>>>>>>         if pasos and pasos[-1]["calle"] == nombre:
+>>>>>>             pasos[-1]["distancia_m"] += seg["distancia_m"]
+               else:
+>>>>>>             pasos.append({"orden": len(pasos) + 1, "calle": nombre, "distancia_m": seg["distancia_m"], "instruccion": f"Continúa por {nombre}."})
+>>>>>>     for paso in pasos:
+>>>>>>         paso["distancia_m"] = round(float(paso["distancia_m"]), 1)
+>>>>>>     return pasos
+       
+       
+    1: def _construir_ruta(
+           grafo: nx.MultiDiGraph,
+           camino: list[Any],
+           modo: str,
+           preferencia: float,
+           noche: bool,
+           clima: dict[str, Any],
+           sombras: dict[tuple[Any, Any, Any], float],
+           penalizaciones: dict[tuple[Any, Any, Any], list[dict[str, Any]]],
+           factor_hora: float,
+           *,
+    1:     fuerza_segura: bool = False,
+       ) -> dict[str, Any]:
+>>>>>>     segmentos: list[dict[str, Any]] = []
+>>>>>>     alertas: dict[int, dict[str, Any]] = {}
+>>>>>>     distancia_total = tiempo_total = sombra_ponderada = comodidad_ponderada = uv_ponderada = 0.0
+>>>>>>     uv = float(clima.get("uv_index") or 0.0)
+>>>>>>     demo = bool(clima.get("es_demo", False))
+>>>>>>     for u, v in zip(camino, camino[1:]):
+>>>>>>         key, attrs = _seleccionar_arista(grafo, u, v, modo, preferencia, noche, sombras, penalizaciones, factor_hora, fuerza_segura)
+>>>>>>         longitud = float(attrs.get("length", 1.0))
+>>>>>>         segundos = _tiempo_base_segundos(longitud, attrs, modo)
+>>>>>>         shadow_fraction = float(sombras.get((u, v, key), 0.0))
+>>>>>>         iluminado = _iluminado(attrs)
+>>>>>>         incidencias = penalizaciones.get((u, v, key), [])
+>>>>>>         _factor, demo_incident, relevantes = _penalizacion(incidencias, modo)
+>>>>>>         demo = demo or demo_incident
+>>>>>>         es_alerta = bool(relevantes)
+>>>>>>         nivel = calcular_indice_comodidad(clima, en_sombra=shadow_fraction >= 0.5)["indice"]
+>>>>>>         sombra_ponderada += shadow_fraction * longitud
+>>>>>>         comodidad_ponderada += float(nivel) * longitud
+>>>>>>         uv_local = uv * (1.0 - 0.85 * shadow_fraction) if not noche else 0.0
+>>>>>>         uv_ponderada += uv_local * longitud
+>>>>>>         distancia_total += longitud
+>>>>>>         tiempo_total += segundos
+>>>>>>         for incidente in relevantes:
+>>>>>>             rid = int(incidente["id"])
+>>>>>>             alertas[rid] = {
+>>>>>>                 "reporte_id": rid,
+>>>>>>                 "categoria": incidente["categoria"],
+>>>>>>                 "urgencia": incidente["urgencia"],
+>>>>>>                 "estado": incidente["estado"],
+>>>>>>                 "confirmaciones": incidente["confirmaciones"],
+>>>>>>                 "descripcion": incidente["descripcion"],
+>>>>>>                 "es_demo": incidente["es_demo"],
+                   }
+>>>>>>         segmentos.append(
+>>>>>>             {
+>>>>>>                 "type": "Feature",
+>>>>>>                 "geometry": {"type": "LineString", "coordinates": _muestra_geometria(grafo, u, v, attrs)},
+>>>>>>                 "properties": {
+>>>>>>                     "desde_nodo": str(u),
+>>>>>>                     "hasta_nodo": str(v),
+>>>>>>                     "nombre": _nombre_calle(attrs),
+>>>>>>                     "distancia_m": round(longitud, 1),
+>>>>>>                     "duracion_s": round(segundos, 1),
+>>>>>>                     "pct_sombra": round(shadow_fraction * 100, 1),
+>>>>>>                     "nivel_comodidad": nivel,
+>>>>>>                     "iluminado": iluminado,
+>>>>>>                     "tiene_alerta": es_alerta,
+>>>>>>                     "alertas": [a["id"] for a in relevantes],
+>>>>>>                     "es_demo": bool(clima.get("es_demo", False) or demo_incident),
+                       },
+                   }
+               )
+>>>>>>     coordenadas: list[list[float]] = []
+>>>>>>     for segment in segmentos:
+>>>>>>         coords = segment["geometry"]["coordinates"]
+>>>>>>         if coordenadas and coords and coordenadas[-1] == coords[0]:
+>>>>>>             coordenadas.extend(coords[1:])
+               else:
+>>>>>>             coordenadas.extend(coords)
+>>>>>>     return {
+>>>>>>         "type": "Feature",
+>>>>>>         "geometry": {"type": "LineString", "coordinates": coordenadas},
+>>>>>>         "segmentos": segmentos,
+>>>>>>         "pasos": _pasos([s["properties"] for s in segmentos]),
+>>>>>>         "distancia_m": round(distancia_total, 1),
+>>>>>>         "duracion_min": round(tiempo_total / 60, 1),
+>>>>>>         "pct_sombra": round(100 * sombra_ponderada / distancia_total, 1) if distancia_total else 0.0,
+>>>>>>         "uv_estimada": round(uv_ponderada / distancia_total, 2) if distancia_total else 0.0,
+>>>>>>         "indice_comodidad_promedio": round(comodidad_ponderada / distancia_total, 1) if distancia_total else None,
+>>>>>>         "alertas": list(alertas.values()),
+>>>>>>         "es_demo": demo,
+           }
+       
+       
+    1: def _diferencias(rapida: dict[str, Any], recomendada: dict[str, Any]) -> dict[str, Any]:
+>>>>>>     alertas_rapida = {a["reporte_id"] for a in rapida["alertas"]}
+>>>>>>     alertas_recomendada = {a["reporte_id"] for a in recomendada["alertas"]}
+>>>>>>     return {
+>>>>>>         "minutos_extra": round(recomendada["duracion_min"] - rapida["duracion_min"], 1),
+>>>>>>         "metros_extra": round(recomendada["distancia_m"] - rapida["distancia_m"], 1),
+>>>>>>         "puntos_porcentuales_sombra": round(recomendada["pct_sombra"] - rapida["pct_sombra"], 1),
+>>>>>>         "uv_ahorrada": round(max(0.0, rapida["uv_estimada"] - recomendada["uv_estimada"]), 2),
+>>>>>>         "mejora_comodidad": round((recomendada["indice_comodidad_promedio"] or 0) - (rapida["indice_comodidad_promedio"] or 0), 1),
+>>>>>>         "alertas_evitadas": len(alertas_rapida - alertas_recomendada),
+>>>>>>         "beneficio_sombra_relevante": recomendada["pct_sombra"] - rapida["pct_sombra"] >= 3.0,
+           }
+       
+       
+    1: def calcular_comparativo(
+           origen: PuntoMOVE,
+           destino: PuntoMOVE,
+           modo: str,
+           instante: datetime | str | None,
+           preferencia: float | None,
+    1:     preset: str | None = None,
+    1:     incluir_segura: bool = False,
+       ) -> dict[str, Any]:
+           """Devuelve ruta más rápida y ruta recomendada con métricas comparables."""
+>>>>>>     modo = modo.strip().lower()
+>>>>>>     if modo not in MODOS:
+>>>>>>         raise ValueError("El modo debe ser peaton, moto o carro.")
+>>>>>>     _validar_punto(origen)
+>>>>>>     _validar_punto(destino)
+>>>>>>     preferencia_final = _normalizar_preferencia(preferencia, preset)
+>>>>>>     hora = _instante_local(instante)
+>>>>>>     if _distancia_m(origen.lat, origen.lon, destino.lat, destino.lon) < 0.5:
+>>>>>>         raise ValueError("El origen y el destino son el mismo punto.")
+>>>>>>     grafo = _cargar_grafo(modo)
+>>>>>>     nodo_origen, ajuste_origen = _ajustar_nodo(grafo, origen)
+>>>>>>     nodo_destino, ajuste_destino = _ajustar_nodo(grafo, destino)
+>>>>>>     if nodo_origen == nodo_destino:
+>>>>>>         raise ValueError("El origen y el destino se ajustan a la misma vía; sepáralos más.")
+       
+>>>>>>     clima = obtener_clima(hora)
+>>>>>>     noche = not bool(clima.get("is_day", 0))
+           # Se calcula una sola pasada por instante y grafo y el servicio CORE la cachea.
+>>>>>>     sombras_salida = fraccion_sombra_por_arista(grafo, hora)
+>>>>>>     penalizaciones = _cargar_penalizaciones(grafo, "walk" if modo == "peaton" else "drive")
+>>>>>>     peso_rapido = _pesos_red(grafo, modo, 0.0, noche, sombras_salida, penalizaciones, 1.0)
+>>>>>>     camino_rapido = _resolver_camino(grafo, nodo_origen, nodo_destino, peso_rapido)
+>>>>>>     distancia_rapida = 0.0
+>>>>>>     tiempo_rapido = 0.0
+>>>>>>     for u, v in zip(camino_rapido, camino_rapido[1:]):
+>>>>>>         _key, attrs = _seleccionar_arista(grafo, u, v, modo, 0.0, noche, sombras_salida, penalizaciones, 1.0)
+>>>>>>         distancia_rapida += float(attrs.get("length", 1.0))
+>>>>>>         tiempo_rapido += _tiempo_base_segundos(float(attrs.get("length", 1.0)), attrs, modo)
+>>>>>>     sombras_media = sombras_salida
+>>>>>>     duracion_proyectada = tiempo_rapido
+>>>>>>     if duracion_proyectada > 20 * 60:
+>>>>>>         mitad = hora + timedelta(seconds=duracion_proyectada / 2)
+>>>>>>         sombras_media = fraccion_sombra_por_arista(grafo, mitad)
+>>>>>>     sombras_costo = {
+>>>>>>         key: (float(sombras_salida.get(key, 0.0)) + float(sombras_media.get(key, 0.0))) / 2
+>>>>>>         for key in set(sombras_salida) | set(sombras_media)
+           }
+>>>>>>     radiacion = float(clima.get("shortwave_radiation") or 0.0)
+>>>>>>     indice_al_sol = float(calcular_indice_comodidad(clima, en_sombra=False)["indice"])
+>>>>>>     factor_calor = 1.0 + max(0.0, 70.0 - indice_al_sol) / 70.0
+>>>>>>     factor_hora = min(1.0, radiacion / 600.0) * factor_calor if not noche else 0.0
+>>>>>>     peso_recomendado = _pesos_red(grafo, modo, preferencia_final, noche, sombras_costo, penalizaciones, factor_hora)
+>>>>>>     camino_recomendado = _resolver_camino(grafo, nodo_origen, nodo_destino, peso_recomendado)
+>>>>>>     rapida = _construir_ruta(grafo, camino_rapido, modo, 0.0, noche, clima, sombras_salida, penalizaciones, factor_hora)
+>>>>>>     recomendada = _construir_ruta(grafo, camino_recomendado, modo, preferencia_final, noche, clima, sombras_salida, penalizaciones, factor_hora)
+           # La capa horaria media queda reflejada en la métrica de sombra cuando el viaje excede 20 min.
+>>>>>>     if sombras_media is not sombras_salida and recomendada["segmentos"]:
+>>>>>>         recomendada = _construir_ruta(grafo, camino_recomendado, modo, preferencia_final, noche, clima, sombras_costo, penalizaciones, factor_hora)
+>>>>>>     resultado: dict[str, Any] = {
+>>>>>>         "modo": modo,
+>>>>>>         "hora_local": hora.isoformat(),
+>>>>>>         "origen": {"lat": origen.lat, "lon": origen.lon, "nombre": origen.nombre, "ajuste_via_m": round(ajuste_origen, 1)},
+>>>>>>         "destino": {"lat": destino.lat, "lon": destino.lon, "nombre": destino.nombre, "ajuste_via_m": round(ajuste_destino, 1)},
+>>>>>>         "preferencia": preferencia_final,
+>>>>>>         "preset": preset,
+>>>>>>         "ruta_rapida": rapida,
+>>>>>>         "ruta_recomendada": recomendada,
+>>>>>>         "diferencias": _diferencias(rapida, recomendada),
+>>>>>>         "fuente": "OSM local, Open-Meteo y CORE",
+>>>>>>         "es_demo": bool(clima.get("es_demo", False) or rapida["es_demo"] or recomendada["es_demo"]),
+           }
+>>>>>>     if incluir_segura:
+>>>>>>         peso_seguro = _pesos_red(grafo, modo, 1.0, noche, sombras_costo, penalizaciones, factor_hora, fuerza_segura=True)
+>>>>>>         camino_seguro = _resolver_camino(grafo, nodo_origen, nodo_destino, peso_seguro)
+>>>>>>         resultado["segura"] = _construir_ruta(grafo, camino_seguro, modo, 1.0, noche, clima, sombras_costo, penalizaciones, factor_hora, fuerza_segura=True)
+>>>>>>     if not resultado["diferencias"]["beneficio_sombra_relevante"] and abs(resultado["diferencias"]["minutos_extra"]) < 0.2:
+>>>>>>         resultado["mensaje"] = "La ruta recomendada es prácticamente igual a la rápida; no se atribuye una ganancia de sombra relevante."
+>>>>>>     return resultado
+       
+       
+    1: def buscar_lugares(q: str, limite: int = 12) -> list[dict[str, Any]]:
+           """Busca barrios, destinos, aliados y calles en los datos ya guardados."""
+>>>>>>     consulta = q.strip().casefold()
+>>>>>>     if len(consulta) < 2:
+>>>>>>         raise ValueError("Escribe al menos dos caracteres para buscar un lugar.")
+>>>>>>     limite = max(1, min(int(limite), 30))
+>>>>>>     salida: list[dict[str, Any]] = []
+>>>>>>     with SessionLocal() as session:
+>>>>>>         for barrio in session.scalars(select(Barrio).order_by(Barrio.nombre)).all():
+>>>>>>             if consulta in barrio.nombre.casefold():
+>>>>>>                 salida.append({"nombre": barrio.nombre, "tipo": "barrio", "lat": barrio.centroide_lat, "lon": barrio.centroide_lon, "es_demo": bool(barrio.es_aproximado), "fuente": "aproximado" if barrio.es_aproximado else "OpenStreetMap"})
+>>>>>>         for sitio in session.scalars(select(SitioTuristico).order_by(SitioTuristico.nombre)).all():
+>>>>>>             if consulta in sitio.nombre.casefold() or consulta in sitio.categoria.casefold():
+>>>>>>                 salida.append({"nombre": sitio.nombre, "tipo": sitio.categoria, "lat": sitio.lat, "lon": sitio.lon, "es_demo": bool(sitio.es_demo), "fuente": "catálogo local"})
+>>>>>>         for marca in session.scalars(select(MarcaAliada).order_by(MarcaAliada.nombre)).all():
+>>>>>>             if consulta in marca.nombre.casefold() or consulta in marca.tipo.casefold():
+>>>>>>                 salida.append({"nombre": marca.nombre, "tipo": marca.tipo, "lat": marca.lat, "lon": marca.lon, "es_demo": bool(marca.es_demo), "fuente": "catálogo local"})
+           # Los nombres de vía se derivan de los grafos descargados y se consolidan.
+>>>>>>     nombres_calles: dict[str, tuple[float, float]] = {}
+>>>>>>     for tipo in ("walk", "drive"):
+>>>>>>         try:
+>>>>>>             grafo = _cargar_grafo("peaton" if tipo == "walk" else "carro")
+>>>>>>         except RuntimeError:
+>>>>>>             continue
+>>>>>>         for u, v, _key, attrs in _aristas(grafo):
+>>>>>>             nombre = _nombre_calle(attrs)
+>>>>>>             if nombre != "vía sin nombre" and consulta in nombre.casefold() and nombre.casefold() not in nombres_calles:
+>>>>>>                 nombres_calles[nombre.casefold()] = ((float(grafo.nodes[u]["y"]) + float(grafo.nodes[v]["y"])) / 2, (float(grafo.nodes[u]["x"]) + float(grafo.nodes[v]["x"])) / 2)
+>>>>>>     salida.extend({"nombre": nombre, "tipo": "calle", "lat": coords[0], "lon": coords[1], "es_demo": False, "fuente": "OpenStreetMap"} for llave, coords in nombres_calles.items() for nombre in [llave.title()])
+>>>>>>     return salida[:limite]
+       
+       
+    1: def alertas_activas(bbox: tuple[float, float, float, float] | None = None) -> list[dict[str, Any]]:
+           """Lista baches/alumbrado activos; bbox WGS84 usa minlon,minlat,maxlon,maxlat."""
+>>>>>>     consulta = select(Reporte).where(
+>>>>>>         Reporte.estado.in_(("pendiente", "en_proceso")),
+>>>>>>         Reporte.categoria.in_(("bache", "alumbrado", "hueco", "alumbrado_dañado", "alumbrado_danado")),
+           )
+>>>>>>     if bbox is not None:
+>>>>>>         if len(bbox) != 4:
+>>>>>>             raise ValueError("bbox requiere min_lon,min_lat,max_lon,max_lat.")
+>>>>>>         min_lon, min_lat, max_lon, max_lat = (float(v) for v in bbox)
+>>>>>>         if min_lon >= max_lon or min_lat >= max_lat:
+>>>>>>             raise ValueError("bbox requiere límites crecientes.")
+>>>>>>         if min_lon < config.CARTAGO_LON_MIN or max_lon > config.CARTAGO_LON_MAX or min_lat < config.CARTAGO_LAT_MIN or max_lat > config.CARTAGO_LAT_MAX:
+>>>>>>             raise ValueError("bbox debe estar dentro del área de Cartago.")
+>>>>>>         consulta = consulta.where(Reporte.lon >= min_lon, Reporte.lon <= max_lon, Reporte.lat >= min_lat, Reporte.lat <= max_lat)
+>>>>>>     with SessionLocal() as session:
+>>>>>>         reportes = session.scalars(consulta.order_by(Reporte.creado_en.desc())).all()
+>>>>>>         return [
+>>>>>>             {
+>>>>>>                 "id": r.id,
+>>>>>>                 "categoria": r.categoria,
+>>>>>>                 "urgencia": r.urgencia,
+>>>>>>                 "estado": r.estado,
+>>>>>>                 "descripcion": r.descripcion,
+>>>>>>                 "confirmaciones": int(r.confirmaciones or 0),
+>>>>>>                 "prioridad": float(r.prioridad or 0),
+>>>>>>                 "lat": float(r.lat),
+>>>>>>                 "lon": float(r.lon),
+>>>>>>                 "creado_en": r.creado_en.isoformat() if r.creado_en else None,
+>>>>>>                 "es_demo": bool(r.es_demo),
+>>>>>>                 "fuente": "reporte ciudadano" if not r.es_demo else "reporte demo",
+                   }
+>>>>>>             for r in reportes
+               ]
+       
+       
+    1: def oasis_cercanos(lat: float, lon: float, radio_m: float = 500.0) -> list[dict[str, Any]]:
+           """Busca parques, soportales y aliados Oasis en un radio métrico."""
+>>>>>>     punto = PuntoMOVE(float(lat), float(lon))
+>>>>>>     _validar_punto(punto)
+>>>>>>     radio = float(radio_m)
+>>>>>>     if not math.isfinite(radio) or not 25 <= radio <= 5000:
+>>>>>>         raise ValueError("El radio debe estar entre 25 y 5000 metros.")
+>>>>>>     origen_utm = Point(*_A_UTM(lon, lat))
+>>>>>>     resultados: list[dict[str, Any]] = []
+>>>>>>     with SessionLocal() as session:
+>>>>>>         aliados = session.scalars(select(MarcaAliada).where(MarcaAliada.es_oasis.is_(True))).all()
+>>>>>>         for aliado in aliados:
+>>>>>>             distancia = _distancia_m(lat, lon, float(aliado.lat), float(aliado.lon))
+>>>>>>             if distancia <= radio:
+>>>>>>                 resultados.append({"nombre": aliado.nombre, "tipo": "oasis_aliado", "lat": aliado.lat, "lon": aliado.lon, "distancia_m": round(distancia, 1), "es_demo": bool(aliado.es_demo), "fuente": "catálogo local"})
+>>>>>>     for nombre_archivo, etiqueta, predeterminado in (("cartago_areas_verdes.geojson", "parque", True), ("cartago_elementos_urbanos.geojson", "cubierta", False)):
+>>>>>>         archivo = Path(config.DATA_DIR) / nombre_archivo
+>>>>>>         if not archivo.is_file():
+>>>>>>             continue
+>>>>>>         try:
+>>>>>>             import geopandas as gpd
+       
+>>>>>>             capa = gpd.read_file(archivo)
+>>>>>>             if capa.crs is None:
+>>>>>>                 capa = capa.set_crs("EPSG:4326")
+>>>>>>             capa = capa.to_crs("EPSG:32618")
+>>>>>>             for _, fila in capa.iterrows():
+>>>>>>                 geom = fila.geometry
+>>>>>>                 if geom is None or geom.is_empty:
+>>>>>>                     continue
+>>>>>>                 props = fila.drop(labels=["geometry"], errors="ignore").to_dict()
+>>>>>>                 if etiqueta == "cubierta" and str(props.get("covered", "")).lower() not in {"yes", "true", "1"} and str(props.get("building", "")).lower() not in {"arcade", "roof", "canopy"}:
+>>>>>>                     continue
+>>>>>>                 distancia = float(geom.distance(origen_utm))
+>>>>>>                 if distancia > radio:
+>>>>>>                     continue
+>>>>>>                 centro = geom.representative_point()
+>>>>>>                 x, y = Transformer.from_crs("EPSG:32618", "EPSG:4326", always_xy=True).transform(centro.x, centro.y)
+>>>>>>                 resultados.append({"nombre": str(props.get("name") or ("Área verde" if etiqueta == "parque" else "Cubierta permanente")), "tipo": etiqueta, "lat": y, "lon": x, "distancia_m": round(distancia, 1), "es_demo": False, "fuente": "OpenStreetMap", "sombra_permanente": etiqueta == "cubierta", "sombra_en_parque_verificada": False if etiqueta == "parque" else None})
+>>>>>>         except Exception:
+>>>>>>             logger.exception("No se pudo consultar la capa de oasis %s", nombre_archivo)
+>>>>>>     resultados.sort(key=lambda item: item["distancia_m"])
+>>>>>>     return resultados

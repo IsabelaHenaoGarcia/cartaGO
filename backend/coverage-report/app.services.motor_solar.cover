@@ -1,0 +1,124 @@
+    1: """Posición solar diaria y horaria para Cartago, calculada con pvlib."""
+       
+    1: from __future__ import annotations
+       
+    1: import logging
+    1: import threading
+    1: from datetime import date, datetime
+    1: from typing import Any
+    1: from zoneinfo import ZoneInfo
+       
+    1: import pandas as pd
+    1: import pvlib
+       
+    1: from app import config
+       
+    1: logger = logging.getLogger(__name__)
+    1: ZONA_HORARIA = ZoneInfo("America/Bogota")
+       
+    1: _LOCK = threading.RLock()
+    1: _cache_diario: dict[str, dict[str, Any]] = {}
+    1: _MAX_DIAS_CACHE = 32
+       
+       
+    1: def _normalizar_instante(instante: datetime | str) -> datetime:
+    4:     if isinstance(instante, str):
+>>>>>>         try:
+>>>>>>             valor = datetime.fromisoformat(instante.strip().replace("Z", "+00:00"))
+>>>>>>         except ValueError as exc:
+>>>>>>             raise ValueError("La fecha y hora debe usar un formato ISO 8601 válido.") from exc
+    4:     elif isinstance(instante, datetime):
+    4:         valor = instante
+           else:
+>>>>>>         raise TypeError("El instante debe ser datetime o texto ISO 8601.")
+       
+    4:     if valor.tzinfo is None:
+>>>>>>         return valor.replace(tzinfo=ZONA_HORARIA)
+    4:     return valor.astimezone(ZONA_HORARIA)
+       
+       
+    1: def _a_iso(valor: Any) -> str | None:
+    4:     if valor is None or pd.isna(valor):
+>>>>>>         return None
+    4:     if isinstance(valor, pd.Timestamp):
+    4:         return valor.isoformat()
+>>>>>>     if isinstance(valor, datetime):
+>>>>>>         return valor.isoformat()
+>>>>>>     return str(valor)
+       
+       
+    1: def _datos_diarios(fecha: date) -> dict[str, Any]:
+    4:     clave = fecha.isoformat()
+    8:     with _LOCK:
+    4:         cache = _cache_diario.get(clave)
+    4:         if cache is not None:
+    3:             return cache
+       
+    1:     lat, lon = getattr(config, "CARTAGO_CENTRO", (4.7464, -75.9117))
+    1:     inicio = pd.Timestamp(fecha.isoformat(), tz=ZONA_HORARIA.key)
+    1:     momentos = pd.date_range(start=inicio, periods=288, freq="5min")
+    1:     posiciones_dia = pvlib.solarposition.get_solarposition(momentos, latitude=lat, longitude=lon)
+    1:     elevaciones = posiciones_dia["apparent_elevation"]
+    1:     maximo = elevaciones.idxmax()
+       
+    3:     eventos = pvlib.solarposition.sun_rise_set_transit_spa(
+    1:         pd.DatetimeIndex([inicio]), latitude=lat, longitude=lon
+    1:     ).iloc[0]
+    1:     resultado = {
+    1:         "amanecer": _a_iso(eventos.get("sunrise")),
+    1:         "atardecer": _a_iso(eventos.get("sunset")),
+    1:         "mediodia_solar": _a_iso(eventos.get("transit")),
+    1:         "hora_maxima_exposicion": _a_iso(maximo),
+    1:         "elevacion_maxima_grados": round(float(elevaciones.loc[maximo]), 3),
+           }
+       
+    2:     with _LOCK:
+    1:         _cache_diario[clave] = resultado
+    1:         if len(_cache_diario) > _MAX_DIAS_CACHE:
+>>>>>>             primer_dia = next(iter(_cache_diario))
+>>>>>>             _cache_diario.pop(primer_dia, None)
+    1:     return resultado
+       
+       
+    1: def limpiar_cache_solar() -> None:
+           """Vacía las efemérides diarias memorizadas."""
+>>>>>>     with _LOCK:
+>>>>>>         _cache_diario.clear()
+       
+       
+    1: def calcular_posicion_solar(instante: datetime | str) -> dict[str, Any]:
+           """Calcula elevación/azimut y eventos solares locales para un instante.
+       
+           El azimut solar sigue la convención de pvlib: grados desde el norte en
+           sentido horario. La dirección de sombra queda 180 grados opuesta y no se
+           entrega cuando el Sol está bajo el horizonte.
+           """
+    4:     local = _normalizar_instante(instante)
+    4:     lat, lon = getattr(config, "CARTAGO_CENTRO", (4.7464, -75.9117))
+   12:     posicion = pvlib.solarposition.get_solarposition(
+    4:         pd.DatetimeIndex([pd.Timestamp(local)]), latitude=lat, longitude=lon
+    4:     ).iloc[0]
+    4:     elevacion = float(posicion["apparent_elevation"])
+    4:     azimut = float(posicion["azimuth"])
+    4:     de_dia = elevacion > 0.0
+    4:     diario = _datos_diarios(local.date())
+       
+   72:     return {
+    4:         "fecha_local": local.date().isoformat(),
+    4:         "hora_local": local.isoformat(),
+    4:         "lat": float(lat),
+    4:         "lon": float(lon),
+    4:         "elevacion_deg": round(elevacion, 3),
+    4:         "azimut_deg": round(azimut % 360.0, 3),
+    4:         "elevacion_grados": round(elevacion, 3),
+    4:         "azimut_grados": round(azimut % 360.0, 3),
+    4:         "azimut_sombra_grados": round((azimut + 180.0) % 360.0, 3) if de_dia else None,
+    4:         "es_de_noche": not de_dia,
+    4:         "amanecer": diario["amanecer"],
+    4:         "atardecer": diario["atardecer"],
+    4:         "mediodia_solar": diario["mediodia_solar"],
+    4:         "hora_maxima_exposicion": diario["hora_maxima_exposicion"],
+    4:         "elevacion_maxima_grados": diario["elevacion_maxima_grados"],
+    4:         "fuente": "pvlib",
+    4:         "es_demo": False,
+           }

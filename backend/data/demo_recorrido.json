@@ -1,0 +1,16 @@
+{
+  "nombre": "Ciclo nocturno de luminaria · Cartago",
+  "origen": {
+    "lat": 4.7493836,
+    "lon": -75.9092971
+  },
+  "destino": {
+    "lat": 4.7529472,
+    "lon": -75.9042688
+  },
+  "hora": "20:00",
+  "modo": "peaton",
+  "distancia_directa_m": 1000.5,
+  "reporte_id": 65,
+  "calle_evitada": "Calle 8"
+}

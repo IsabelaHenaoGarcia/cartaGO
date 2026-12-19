@@ -1,0 +1,279 @@
+    1: """Consulta y normalización del clima horario de Cartago.
+       
+       La fuente primaria es Open-Meteo. Un caché local de quince minutos limita las
+       peticiones y una climatología determinista mantiene disponibles los endpoints
+       si la red falla o la hora consultada queda fuera del pronóstico.
+       """
+       
+    1: from __future__ import annotations
+       
+    1: import json
+    1: import logging
+    1: import math
+    1: import threading
+    1: import time
+    1: from datetime import datetime, timedelta
+    1: from pathlib import Path
+    1: from typing import Any
+    1: from zoneinfo import ZoneInfo
+       
+    1: import httpx
+       
+    1: from app import config
+       
+    1: logger = logging.getLogger(__name__)
+       
+    1: ZONA_HORARIA = ZoneInfo("America/Bogota")
+    1: VARIABLES_HORARIAS: tuple[str, ...] = (
+           "temperature_2m",
+           "apparent_temperature",
+           "relative_humidity_2m",
+           "shortwave_radiation",
+           "direct_radiation",
+           "diffuse_radiation",
+           "direct_normal_irradiance",
+           "uv_index",
+           "cloud_cover",
+           "wind_speed_10m",
+           "precipitation",
+           "is_day",
+       )
+       
+    1: _LOCK = threading.RLock()
+    1: _cache_memoria: tuple[float, dict[str, Any]] | None = None
+    1: _CACHE_PATH = Path(getattr(config, "OPEN_METEO_CACHE_DIR", Path("data/cache/clima"))) / "open_meteo_cartago.json"
+       
+       
+    1: def _ttl_segundos() -> int:
+    3:     return int(getattr(config, "OPEN_METEO_CACHE_TTL_SECONDS", 900))
+       
+       
+    1: def _normalizar_instante(instante: datetime | str | None) -> datetime:
+           """Interpreta valores naive como hora de Cartago y devuelve hora local."""
+    3:     if instante is None:
+>>>>>>         valor = datetime.now(ZONA_HORARIA)
+    3:     elif isinstance(instante, str):
+>>>>>>         try:
+>>>>>>             valor = datetime.fromisoformat(instante.strip().replace("Z", "+00:00"))
+>>>>>>         except ValueError as exc:
+>>>>>>             raise ValueError("La hora debe ser una fecha ISO 8601 válida.") from exc
+    3:     elif isinstance(instante, datetime):
+    3:         valor = instante
+           else:
+>>>>>>         raise TypeError("La hora debe ser datetime, texto ISO 8601 o None.")
+       
+    3:     if valor.tzinfo is None:
+>>>>>>         valor = valor.replace(tzinfo=ZONA_HORARIA)
+           else:
+    3:         valor = valor.astimezone(ZONA_HORARIA)
+    3:     return valor.replace(minute=0, second=0, microsecond=0)
+       
+       
+    1: def _parametros_open_meteo() -> dict[str, str]:
+    2:     lat, lon = getattr(config, "CARTAGO_CENTRO", (4.7464, -75.9117))
+    2:     variables = ",".join(VARIABLES_HORARIAS)
+    2:     dias = max(1, min(16, int(getattr(config, "OPEN_METEO_FORECAST_DAYS", 7))))
+    2:     return {
+    2:         "latitude": str(lat),
+    2:         "longitude": str(lon),
+    2:         "hourly": variables,
+    2:         "timezone": "America/Bogota",
+    2:         "wind_speed_unit": "ms",
+    2:         "forecast_days": str(dias),
+    2:         "past_days": "1",
+           }
+       
+       
+    1: def _consultar_open_meteo(params: dict[str, str]) -> dict[str, Any]:
+           """Obtiene el pronóstico bruto con timeout y reintentos acotados."""
+>>>>>>     url = getattr(config, "OPEN_METEO_URL", "https://api.open-meteo.com/v1/forecast")
+>>>>>>     timeout = float(getattr(config, "OPEN_METEO_TIMEOUT_SECONDS", 8.0))
+>>>>>>     reintentos = max(0, int(getattr(config, "OPEN_METEO_RETRIES", 2)))
+>>>>>>     ultimo_error: Exception | None = None
+       
+>>>>>>     for intento in range(reintentos + 1):
+>>>>>>         try:
+>>>>>>             response = httpx.get(url, params=params, timeout=timeout)
+>>>>>>             response.raise_for_status()
+>>>>>>             resultado = response.json()
+>>>>>>             if not isinstance(resultado, dict):
+>>>>>>                 raise ValueError("Open-Meteo devolvió una respuesta con formato inesperado.")
+>>>>>>             return resultado
+>>>>>>         except (httpx.HTTPError, ValueError) as exc:
+>>>>>>             ultimo_error = exc
+>>>>>>             if intento < reintentos:
+>>>>>>                 espera = min(2 ** intento, 4)
+>>>>>>                 logger.warning(
+>>>>>>                     "Error consultando Open-Meteo (intento %s/%s): %s; reintento en %ss",
+>>>>>>                     intento + 1,
+>>>>>>                     reintentos + 1,
+>>>>>>                     exc,
+>>>>>>                     espera,
+                       )
+>>>>>>                 time.sleep(espera)
+       
+>>>>>>     raise RuntimeError("No fue posible consultar el clima de Open-Meteo.") from ultimo_error
+       
+       
+    1: def _leer_cache() -> tuple[dict[str, Any] | None, bool]:
+           """Devuelve el pronóstico en memoria o disco si aún está vigente."""
+           global _cache_memoria
+    3:     ahora = time.time()
+    3:     ttl = _ttl_segundos()
+    6:     with _LOCK:
+    3:         if _cache_memoria is not None:
+    1:             guardado_en, payload = _cache_memoria
+    1:             if ahora - guardado_en < ttl:
+    1:                 return payload, True
+>>>>>>             _cache_memoria = None
+       
+    2:         try:
+    2:             datos = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+>>>>>>             guardado_en = float(datos["guardado_en"])
+>>>>>>             payload = datos["payload"]
+>>>>>>             if ahora - guardado_en < ttl and isinstance(payload, dict):
+>>>>>>                 _cache_memoria = (guardado_en, payload)
+>>>>>>                 return payload, True
+    2:         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+    2:             pass
+    2:     return None, False
+       
+       
+    1: def _guardar_cache(payload: dict[str, Any]) -> None:
+           global _cache_memoria
+    1:     guardado_en = time.time()
+    2:     with _LOCK:
+    1:         _cache_memoria = (guardado_en, payload)
+    1:         try:
+    1:             _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    1:             temporal = _CACHE_PATH.with_suffix(".tmp")
+    2:             temporal.write_text(
+    1:                 json.dumps({"guardado_en": guardado_en, "payload": payload}, ensure_ascii=False),
+    1:                 encoding="utf-8",
+                   )
+    1:             temporal.replace(_CACHE_PATH)
+>>>>>>         except OSError as exc:
+>>>>>>             logger.warning("No se pudo guardar el caché de clima en disco: %s", exc)
+       
+       
+    1: def limpiar_cache_clima() -> None:
+           """Limpia caché de memoria y disco; útil en pruebas o refrescos manuales."""
+           global _cache_memoria
+    8:     with _LOCK:
+    4:         _cache_memoria = None
+    4:         try:
+    4:             _CACHE_PATH.unlink(missing_ok=True)
+>>>>>>         except OSError as exc:
+>>>>>>             logger.warning("No se pudo borrar el caché de clima: %s", exc)
+       
+       
+    1: def _obtener_pronostico() -> tuple[dict[str, Any], bool]:
+    3:     payload, cache_hit = _leer_cache()
+    3:     if payload is not None:
+    1:         return payload, cache_hit
+    2:     payload = _consultar_open_meteo(_parametros_open_meteo())
+    1:     _guardar_cache(payload)
+    1:     return payload, False
+       
+       
+    1: def _indice_hora(horas: list[Any], objetivo: str) -> int | None:
+    2:     try:
+    2:         return horas.index(objetivo)
+>>>>>>     except ValueError:
+>>>>>>         return None
+       
+       
+    1: def _clima_estimado(instante: datetime, motivo: str, *, cache_hit: bool = False) -> dict[str, Any]:
+           """Climatología horaria simple de Cartago, marcada como estimación."""
+    1:     respaldo = getattr(config, "OPEN_METEO_FALLBACK", {})
+    1:     hora_decimal = instante.hour + instante.minute / 60
+    1:     fase = 2 * math.pi * (hora_decimal - 8) / 24
+    1:     temperatura = float(respaldo.get("temperature_2m", 23.0)) + 3.0 * math.sin(fase)
+    1:     aparente_base = float(respaldo.get("apparent_temperature", temperatura))
+    1:     humedad = max(48.0, min(91.0, float(respaldo.get("relative_humidity_2m", 72.0)) - 12.0 * math.sin(fase)))
+    1:     viento = float(respaldo.get("wind_speed_10m", 1.5)) + 0.4 * max(0.0, math.sin(fase))
+    1:     elevacion_proxy = max(0.0, math.sin(math.pi * (hora_decimal - 6) / 12))
+    1:     de_dia = 6 <= hora_decimal < 18
+    1:     radiacion_corta = round(float(respaldo.get("shortwave_radiation", 480.0)) * elevacion_proxy, 1) if de_dia else 0.0
+    1:     radiacion_directa = round(float(respaldo.get("direct_radiation", 230.0)) * elevacion_proxy, 1) if de_dia else 0.0
+    1:     radiacion_difusa = round(float(respaldo.get("diffuse_radiation", 250.0)) * elevacion_proxy, 1) if de_dia else 0.0
+    1:     dni = round(float(respaldo.get("direct_normal_irradiance", 430.0)) * elevacion_proxy, 1) if de_dia else 0.0
+    1:     uv = round(float(respaldo.get("uv_index", 7.0)) * elevacion_proxy, 1) if de_dia else 0.0
+    1:     aparente = aparente_base + (humedad - float(respaldo.get("relative_humidity_2m", 72.0))) * 0.018 + (temperatura - float(respaldo.get("temperature_2m", 23.0))) - viento * 0.1
+       
+   18:     return {
+    1:         "hora_local": instante.isoformat(),
+    1:         "temperature_2m": round(temperatura, 1),
+    1:         "apparent_temperature": round(aparente, 1),
+    1:         "relative_humidity_2m": round(humedad),
+    1:         "shortwave_radiation": radiacion_corta,
+    1:         "direct_radiation": radiacion_directa,
+    1:         "diffuse_radiation": radiacion_difusa,
+    1:         "direct_normal_irradiance": dni,
+    1:         "uv_index": uv,
+    1:         "cloud_cover": respaldo.get("cloud_cover", 55.0),
+    1:         "wind_speed_10m": round(viento, 1),
+    1:         "precipitation": respaldo.get("precipitation", 0.0),
+    1:         "is_day": bool(respaldo.get("is_day", 1)) if de_dia else False,
+    1:         "fuente": "estimado",
+    1:         "es_demo": True,
+    1:         "cache_hit": cache_hit,
+    1:         "mensaje": motivo,
+           }
+       
+       
+    1: def obtener_clima(instante: datetime | str | None = None) -> dict[str, Any]:
+           """Devuelve el clima horario de Cartago, con caché y fallback determinista.
+       
+           Las horas sin zona se interpretan en ``America/Bogota``. Los minutos se
+           ajustan a la hora de inicio correspondiente porque Open-Meteo entrega datos
+           horarios. Si la hora no aparece en el pronóstico disponible, se devuelve
+           una estimación explícita en vez de extrapolar valores observados.
+           """
+    3:     hora = _normalizar_instante(instante)
+    3:     try:
+    3:         payload, cache_hit = _obtener_pronostico()
+    1:     except Exception as exc:
+    1:         logger.warning("Se usará clima estimado porque falló Open-Meteo: %s", exc)
+    1:         return _clima_estimado(hora, "Clima estimado: Open-Meteo no está disponible.")
+       
+    2:     hourly = payload.get("hourly")
+    2:     horas = hourly.get("time") if isinstance(hourly, dict) else None
+    2:     if not isinstance(horas, list):
+>>>>>>         logger.warning("Open-Meteo no incluyó la serie horaria esperada")
+>>>>>>         return _clima_estimado(hora, "Clima estimado: respuesta horaria incompleta.", cache_hit=cache_hit)
+       
+    2:     indice = _indice_hora(horas, hora.strftime("%Y-%m-%dT%H:00"))
+    2:     if indice is None:
+>>>>>>         return _clima_estimado(
+>>>>>>             hora,
+>>>>>>             "Clima estimado: la hora queda fuera del pronóstico disponible.",
+>>>>>>             cache_hit=cache_hit,
+               )
+       
+    2:     resultado: dict[str, Any] = {"hora_local": hora.isoformat()}
+    2:     incompleto = False
+   26:     for variable in VARIABLES_HORARIAS:
+   24:         valores = hourly.get(variable)
+   24:         valor = valores[indice] if isinstance(valores, list) and indice < len(valores) else None
+   24:         if valor is None:
+>>>>>>             incompleto = True
+   24:         resultado[variable] = bool(valor) if variable == "is_day" and valor is not None else valor
+       
+    2:     if incompleto:
+>>>>>>         respaldo = _clima_estimado(hora, "Algunas variables del pronóstico fueron estimadas.", cache_hit=cache_hit)
+>>>>>>         for variable in VARIABLES_HORARIAS:
+>>>>>>             if resultado.get(variable) is None:
+>>>>>>                 resultado[variable] = respaldo[variable]
+       
+    4:     resultado.update(
+    2:         {
+    2:             "fuente": "open_meteo",
+    2:             "es_demo": incompleto,
+    2:             "cache_hit": cache_hit,
+               }
+           )
+    2:     if incompleto:
+>>>>>>         resultado["fuente"] = "mixto"
+>>>>>>         resultado["mensaje"] = "Algunas variables se completaron con valores estimados."
+    2:     return resultado

@@ -1,0 +1,51 @@
+    1: """Flujo transversal aislado: Vision → libro mayor/canje → resolución → Analytics."""
+    1: import io
+    1: from PIL import Image,ImageDraw
+    1: import networkx as nx
+    1: from fastapi.testclient import TestClient
+    1: from sqlalchemy import create_engine
+    1: from sqlalchemy.orm import sessionmaker
+    1: from app.main import app
+    1: from app.db import Base
+    1: from app.models import Usuario,MarcaAliada,Promocion
+    1: from app.routers import vision,impact,analytics
+    1: from app.services import puntos
+    1: from app.services import vision as vision_service
+    1: from app.services import ruteador
+       
+    1: def imagen(color):
+    3:  im=Image.new("RGB",(32,32),color);draw=ImageDraw.Draw(im)
+   27:  for x in range(0,32,4):draw.rectangle((x,0,x+1,31),fill="black" if x%8==0 else "white")
+    3:  b=io.BytesIO();im.save(b,"JPEG");return b.getvalue()
+       
+    1: def test_ciclo_reporta_duplica_puntos_canjea_resuelve_y_mide(tmp_path,monkeypatch):
+    1:  e=create_engine(f"sqlite:///{(tmp_path/'cycle.db').as_posix()}",connect_args={"check_same_thread":False});Base.metadata.create_all(e);sf=sessionmaker(e,expire_on_commit=False)
+    5:  for module in (vision,impact,analytics,puntos):monkeypatch.setattr(module,"SessionLocal",sf)
+    1:  monkeypatch.setattr(ruteador,"SessionLocal",sf)
+    1:  g=nx.MultiDiGraph(crs="EPSG:4326")
+    1:  nodes={1:(-75.9117,4.7464),2:(-75.9107,4.7464),3:(-75.9117,4.7474),4:(-75.9107,4.7474)}
+    5:  for n,(x,y) in nodes.items():g.add_node(n,x=x,y=y)
+    5:  for u,v,l in [(1,2,100),(2,4,100),(1,3,150),(3,4,150)]:g.add_edge(u,v,length=l,highway="residential",name="Calle Test",lit="yes")
+    1:  monkeypatch.setattr(ruteador,"_cargar_grafo",lambda modo:g)
+    1:  monkeypatch.setattr(ruteador,"obtener_clima",lambda _: {"is_day":1,"es_demo":False,"shortwave_radiation":500,"uv_index":6,"temperature_2m":27,"apparent_temperature":29,"relative_humidity_2m":60,"direct_radiation":300,"diffuse_radiation":100,"wind_speed_10m":2,"precipitation":0})
+    1:  shadows={(1,2,0):0.0,(2,4,0):0.0,(1,3,0):0.9,(3,4,0):0.9};monkeypatch.setattr(ruteador,"fraccion_sombra_por_arista",lambda *a,**k:shadows)
+    1:  monkeypatch.setattr(vision,"invalidar_cache_penalizaciones",lambda:None)
+    1:  monkeypatch.setattr(vision_service,"clasificar_imagen",lambda _: {"foto_valida":True,"categoria":"bache","urgencia":"critica","descripcion":"Bache visible","confianza":.99,"motivo_urgencia":"Riesgo vial","fuente":"gemini","es_demo":False})
+    1:  hashes=iter(["hash-before","hash-confirmation","hash-after"]);monkeypatch.setattr(vision_service,"validar_imagen",lambda _: ("image/jpeg",next(hashes)))
+    1:  monkeypatch.setattr(vision_service,"verificar_reparacion",lambda a,b:{"reparado":True,"confianza":.99,"descripcion":"Cambio visible","fuente":"gemini"})
+    1:  monkeypatch.setattr(analytics,"obtener_clima",lambda _: {"is_day":0,"es_demo":False,"temperature_2m":22,"apparent_temperature":22,"relative_humidity_2m":60})
+    1:  monkeypatch.setattr(analytics,"calcular_indice_comodidad",lambda *a,**k:{"indice":80})
+    2:  with sf.begin() as s:
+    1:   u=Usuario(alias="cycle");m=MarcaAliada(nombre="Oasis ciclo",lat=4.7464,lon=-75.9117,es_oasis=True);s.add_all([u,m]);s.flush();uid,mid=u.id,m.id;s.add(Promocion(marca_id=mid,titulo="Agua",costo_puntos=10,stock=2))
+    1:  with sf() as s:pid=s.query(Promocion.id).scalar()
+    1:  calls=[];monkeypatch.setattr(vision,"invalidar_cache_penalizaciones",lambda:calls.append(True))
+    2:  with TestClient(app) as c:
+    1:   a=c.post("/api/vision/reportes",data={"lat":4.7464,"lon":-75.9112,"usuario_id":uid},files={"archivo":("a.jpg",imagen("red"),"image/jpeg")});assert a.status_code==200;rid=a.json()["id"]
+    1:   dup=c.post("/api/vision/reportes",data={"lat":4.74641,"lon":-75.9112},files={"archivo":("b.jpg",imagen("blue"),"image/jpeg")});assert dup.status_code==200 and dup.json()["duplicado"]
+    1:   route=c.post("/api/move/ruta",json={"origen":{"lat":nodes[1][1],"lon":nodes[1][0]},"destino":{"lat":nodes[4][1],"lon":nodes[4][0]},"modo":"moto","hora":"2026-12-13T12:00:00-05:00","preferencia":1.0});assert route.status_code==200;assert route.json()["ruta_rapida"]["alertas"];assert route.json()["ruta_recomendada"]["distancia_m"]>=route.json()["ruta_rapida"]["distancia_m"]
+    1:   award=impact.otorgar_puntos(uid,"reporte_validado","cycle-report");assert award["saldo"]>0
+    1:   canje=c.post("/api/impact/canjear",json={"usuario_id":uid,"promocion_id":pid});assert canje.status_code==200
+    1:   res=c.post(f"/api/vision/reportes/{rid}/resolucion",files={"archivo":("after.jpg",imagen("green"),"image/jpeg")});assert res.status_code==200 and res.json()["estado"]=="resuelto"
+    1:   kpi=c.get("/api/analytics/kpis").json();assert kpi["total_reportes"]==1 and kpi["estados"]["resuelto"]["cantidad"]==1
+    1:  assert calls and dup.json()["confirmaciones"]==1
+    1:  e.dispose()

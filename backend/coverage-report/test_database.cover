@@ -1,0 +1,45 @@
+    1: from __future__ import annotations
+       
+    1: from sqlalchemy import create_engine, inspect
+       
+    1: from app.db import Base
+    1: import app.models  # noqa: F401 - registra los modelos en el metadata compartido
+       
+       
+    1: def test_base_crea_tablas_de_dominio_en_una_bd_vacia(tmp_path):
+           """La inicialización crea el esquema completo sin depender de la BD local."""
+    1:     database_url = f"sqlite:///{(tmp_path / 'modulo1.db').as_posix()}"
+    1:     engine = create_engine(database_url)
+    1:     try:
+    1:         Base.metadata.create_all(bind=engine)
+    1:         tables = set(inspect(engine).get_table_names())
+           finally:
+    1:         engine.dispose()
+       
+    1:     expected = {
+               "usuarios",
+               "reportes",
+               "sitios_turisticos",
+               "marcas_aliadas",
+               "promociones",
+               "canjes",
+               "transacciones_puntos",
+               "patrocinios",
+               "barrios",
+           }
+    1:     assert expected <= tables
+       
+       
+    1: def test_reporte_tiene_campos_necesarios_para_el_seed_y_modulos_siguientes():
+    1:     from app.models import Reporte
+       
+    1:     columns = set(Reporte.__table__.columns.keys())
+    2:     assert {
+               "lat",
+               "lon",
+               "categoria",
+               "urgencia",
+               "estado",
+               "es_demo",
+               "creado_en",
+    1:     } <= columns

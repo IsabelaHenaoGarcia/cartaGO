@@ -1,0 +1,102 @@
+    1: """Esquemas compartidos y validación geográfica inicial."""
+       
+    1: from typing import Any
+       
+    1: from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+       
+    1: from app.config import CARTAGO_LAT_MAX, CARTAGO_LAT_MIN, CARTAGO_LON_MAX, CARTAGO_LON_MIN
+       
+       
+    2: class CoordenadasCartago(BaseModel):
+    1:     """Par de coordenadas geográficas dentro del área de trabajo de Cartago."""
+       
+    1:     model_config = ConfigDict(extra="forbid")
+       
+    1:     lat: float = Field(ge=-90, le=90)
+    1:     lon: float = Field(ge=-180, le=180)
+       
+    2:     @field_validator("lat")
+    2:     @classmethod
+    2:     def validar_latitud_cartago(cls, value: float) -> float:
+>>>>>>         if not CARTAGO_LAT_MIN <= value <= CARTAGO_LAT_MAX:
+>>>>>>             raise ValueError("La latitud debe estar dentro del área de Cartago, Valle del Cauca.")
+>>>>>>         return value
+       
+    2:     @field_validator("lon")
+    2:     @classmethod
+    2:     def validar_longitud_cartago(cls, value: float) -> float:
+>>>>>>         if not CARTAGO_LON_MIN <= value <= CARTAGO_LON_MAX:
+>>>>>>             raise ValueError("La longitud debe estar dentro del área de Cartago, Valle del Cauca.")
+>>>>>>         return value
+       
+       
+    2: class ExplicarCORERequest(BaseModel):
+    1:     """Resultado ya calculado que Gemini solo puede explicar."""
+       
+    2:     model_config = ConfigDict(
+    1:         extra="forbid",
+    1:         json_schema_extra={
+    2:             "examples": [
+    1:                 {
+    1:                     "clima": {"apparent_temperature": 29.0, "uv_index": 6.0, "es_demo": False},
+    1:                     "resultado": {"indice": 68.0, "categoria": "Cómodo", "en_sombra": True},
+                       }
+                   ]
+               },
+           )
+       
+    1:     clima: dict[str, Any]
+    1:     resultado: dict[str, Any]
+       
+       
+    2: class PuntoRutaMOVE(BaseModel):
+    1:     """Un origen o destino puede darse por coordenadas o por nombre local."""
+       
+    1:     model_config = ConfigDict(extra="forbid")
+       
+    1:     lat: float | None = Field(default=None, ge=-90, le=90)
+    1:     lon: float | None = Field(default=None, ge=-180, le=180)
+    1:     nombre: str | None = Field(default=None, min_length=2, max_length=180)
+       
+    2:     @model_validator(mode="after")
+    2:     def validar_referencia(self) -> "PuntoRutaMOVE":
+>>>>>>         if (self.lat is None) != (self.lon is None):
+>>>>>>             raise ValueError("lat y lon deben enviarse juntas.")
+>>>>>>         if self.lat is None and not self.nombre:
+>>>>>>             raise ValueError("Indica coordenadas o un nombre de lugar.")
+>>>>>>         if self.lat is not None and not CARTAGO_LAT_MIN <= self.lat <= CARTAGO_LAT_MAX:
+>>>>>>             raise ValueError("La latitud debe estar dentro del área de Cartago.")
+>>>>>>         if self.lon is not None and not CARTAGO_LON_MIN <= self.lon <= CARTAGO_LON_MAX:
+>>>>>>             raise ValueError("La longitud debe estar dentro del área de Cartago.")
+>>>>>>         return self
+       
+       
+    2: class RutaMOVERequest(BaseModel):
+    1:     """Parámetros estrictos para el comparador de rutas MOVE."""
+       
+    2:     model_config = ConfigDict(
+    1:         extra="forbid",
+    1:         json_schema_extra={
+    2:             "examples": [{
+    1:                 "origen": {"nombre": "Casa del Virrey"},
+    1:                 "destino": {"lat": 4.7392, "lon": -75.9160},
+    1:                 "modo": "peaton",
+    1:                 "hora": "2026-12-13T12:30:00-05:00",
+    1:                 "preferencia": 0.7,
+                   }]
+               },
+           )
+       
+    1:     origen: PuntoRutaMOVE
+    1:     destino: PuntoRutaMOVE
+    1:     modo: str = Field(default="peaton", pattern="^(peaton|moto|carro)$")
+    1:     hora: str | None = Field(default=None, max_length=40)
+    1:     preferencia: float | None = Field(default=None, ge=0, le=1)
+    1:     preset: str | None = Field(default=None, pattern="^(rapida|equilibrada|fresca|segura)$")
+    1:     incluir_segura: bool = False
+       
+    2:     @model_validator(mode="after")
+    2:     def validar_preferencia(self) -> "RutaMOVERequest":
+>>>>>>         if self.preferencia is None and self.preset is None:
+>>>>>>             self.preferencia = 0.5
+>>>>>>         return self

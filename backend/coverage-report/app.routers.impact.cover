@@ -1,0 +1,101 @@
+    1: """Libro mayor de puntos, promociones, canjes y patrocinios."""
+    1: from __future__ import annotations
+    1: import secrets, string
+    1: import threading
+    1: from datetime import datetime, timedelta, timezone
+    1: from typing import Any
+    1: from fastapi import APIRouter, Header, HTTPException, Query
+    1: from pydantic import BaseModel, ConfigDict, Field
+    1: from sqlalchemy import select, func
+    1: from sqlalchemy.exc import IntegrityError
+    1: from app import config
+    1: from app.db import SessionLocal
+    1: from app.models import Usuario, TransaccionPuntos, MarcaAliada, Promocion, Canje, Patrocinio, Reporte
+    1: router=APIRouter(prefix="/api/impact",tags=["SOMBRA IMPACT & REWARDS"])
+    1: _LOCK_CANJES=threading.RLock()
+    2: class CanjearIn(BaseModel):
+    1:  model_config=ConfigDict(extra="forbid")
+    1:  usuario_id:int=Field(gt=0);promocion_id:int=Field(gt=0)
+    2: class PatrocinioIn(BaseModel):
+    1:  model_config=ConfigDict(extra="forbid")
+    1:  marca_id:int=Field(gt=0);descripcion:str=Field(min_length=5,max_length=1000);arboles:int=Field(default=0,ge=0);lat:float=Field(ge=config.CARTAGO_LAT_MIN,le=config.CARTAGO_LAT_MAX);lon:float=Field(ge=config.CARTAGO_LON_MIN,le=config.CARTAGO_LON_MAX)
+    1: def saldo(session,uid):return int(session.scalar(select(func.coalesce(func.sum(TransaccionPuntos.delta),0)).where(TransaccionPuntos.usuario_id==uid)) or 0)
+    1: def _expiry(c):
+>>>>>>  if c.estado=="generado" and c.creado_en and c.creado_en.replace(tzinfo=timezone.utc)+timedelta(hours=config.REDEMPTION_TTL_HOURS)<=datetime.now(timezone.utc):c.estado="vencido"
+>>>>>>  return c
+    2: @router.get("/marcas")
+    2: def marcas():
+>>>>>>  with SessionLocal() as s:return [{"id":m.id,"nombre":m.nombre,"tipo":m.tipo,"lat":m.lat,"lon":m.lon,"direccion":m.direccion,"es_oasis":m.es_oasis,"es_demo":m.es_demo} for m in s.scalars(select(MarcaAliada).order_by(MarcaAliada.nombre)).all()]
+    2: @router.get("/promociones")
+    2: def promociones(marca_id:int|None=None,costo_max:int|None=Query(None,ge=0),lat:float|None=None,lon:float|None=None,radio_m:float=Query(5000,gt=0,le=50000)):
+>>>>>>  with SessionLocal() as s:
+>>>>>>   q=select(Promocion,MarcaAliada).join(MarcaAliada)
+>>>>>>   if marca_id:q=q.where(Promocion.marca_id==marca_id)
+>>>>>>   if costo_max is not None:q=q.where(Promocion.costo_puntos<=costo_max)
+>>>>>>   salida=[]
+>>>>>>   for p,m in s.execute(q).all():
+>>>>>>    if p.stock<=0 or p.vigencia and p.vigencia.replace(tzinfo=timezone.utc)<datetime.now(timezone.utc):continue
+>>>>>>    d=None
+>>>>>>    if lat is not None and lon is not None:
+>>>>>>     from app.routers.vision import dist_m
+>>>>>>     d=round(dist_m(lat,lon,m.lat,m.lon),1)
+>>>>>>     if d>radio_m:continue
+>>>>>>    salida.append({"id":p.id,"marca_id":m.id,"marca":m.nombre,"titulo":p.titulo,"descuento":p.descuento,"costo_puntos":p.costo_puntos,"stock":p.stock,"vigencia":p.vigencia.isoformat() if p.vigencia else None,"distancia_m":d,"es_demo":m.es_demo})
+>>>>>>   return salida
+    2: @router.post("/canjear")
+    2: def canjear(req:CanjearIn):
+>>>>>>  try:
+         # SQLite no implementa SELECT FOR UPDATE. Serializamos canjes dentro del
+         # proceso y mantenemos la transacción corta; en PostgreSQL aplica row lock.
+>>>>>>   with _LOCK_CANJES, SessionLocal.begin() as s:
+>>>>>>    u=s.get(Usuario,req.usuario_id);p=s.scalar(select(Promocion).where(Promocion.id==req.promocion_id).with_for_update())
+>>>>>>    if not u:raise HTTPException(404,"Usuario no encontrado.")
+>>>>>>    if not p:raise HTTPException(404,"Promoción no encontrada.")
+>>>>>>    if p.stock<=0:raise HTTPException(409,"Promoción agotada.")
+>>>>>>    if p.vigencia and p.vigencia.replace(tzinfo=timezone.utc)<datetime.now(timezone.utc):raise HTTPException(409,"Promoción vencida.")
+>>>>>>    actual=saldo(s,u.id)
+>>>>>>    if actual<p.costo_puntos:raise HTTPException(409,"Saldo insuficiente.")
+>>>>>>    code="SOM-"+"".join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(12));p.stock-=1
+>>>>>>    c=Canje(usuario_id=u.id,promocion_id=p.id,codigo=code,estado="generado");s.add(c);s.flush()
+>>>>>>    s.add(TransaccionPuntos(usuario_id=u.id,delta=-p.costo_puntos,motivo="canje_promocion",referencia=str(c.id)))
+>>>>>>    return {"id":c.id,"codigo":code,"estado":c.estado,"vence_en":(datetime.now(timezone.utc)+timedelta(hours=config.REDEMPTION_TTL_HOURS)).isoformat(),"saldo":actual-p.costo_puntos,"es_demo":True}
+>>>>>>  except IntegrityError as e:raise HTTPException(409,"No se pudo reservar el stock; intenta de nuevo.") from e
+    1: def otorgar_puntos(usuario_id:int,motivo:str,referencia:str|None=None)->dict[str,Any]:
+        """API pública del libro mayor para VISION y otros módulos."""
+    4:  from app.services.puntos import otorgar_puntos as acreditar
+    4:  return acreditar(usuario_id,motivo,referencia)
+    2: @router.post("/canjes/{codigo}/usar")
+    2: def usar(codigo:str,x_marca_token:str|None=Header(None)):
+>>>>>>  if not config.VISION_ADMIN_TOKEN or not secrets.compare_digest(x_marca_token or "",config.VISION_ADMIN_TOKEN):raise HTTPException(403,"Credencial de marca inválida.")
+>>>>>>  with SessionLocal.begin() as s:
+>>>>>>   c=s.scalar(select(Canje).where(Canje.codigo==codigo).with_for_update())
+>>>>>>   if not c:raise HTTPException(404,"Canje no encontrado.")
+>>>>>>   _expiry(c)
+>>>>>>   if c.estado!="generado":raise HTTPException(409,f"El canje está {c.estado}.")
+>>>>>>   c.estado="usado";return {"codigo":c.codigo,"estado":c.estado}
+    2: @router.post("/patrocinios")
+    2: def patrocinar(req:PatrocinioIn):
+>>>>>>  with SessionLocal.begin() as s:
+>>>>>>   m=s.get(MarcaAliada,req.marca_id)
+>>>>>>   if not m:raise HTTPException(404,"Marca no encontrada.")
+>>>>>>   p=Patrocinio(marca_id=m.id,descripcion=req.descripcion,arboles=req.arboles,lat=req.lat,lon=req.lon,estado="propuesto");s.add(p);s.flush()
+>>>>>>   return {"id":p.id,"estado":p.estado,"marca":m.nombre,"es_oasis":m.es_oasis,"es_demo":m.es_demo}
+    2: @router.patch("/patrocinios/{pid}")
+    2: def estado_patrocinio(pid:int,estado:str, evidencia:str|None=None):
+>>>>>>  if estado not in {"propuesto","en_ejecucion","completado"}:raise HTTPException(422,"Estado de patrocinio inválido.")
+>>>>>>  if estado=="completado" and not evidencia:raise HTTPException(422,"Adjunta referencia de evidencia para completar.")
+>>>>>>  with SessionLocal.begin() as s:
+>>>>>>   p=s.get(Patrocinio,pid)
+>>>>>>   if not p:raise HTTPException(404,"Patrocinio no encontrado.")
+>>>>>>   p.estado=estado
+>>>>>>   if estado in {"en_ejecucion","completado"}:p.marca.es_oasis=True
+>>>>>>   return {"id":p.id,"estado":p.estado,"evidencia":evidencia,"es_oasis":p.marca.es_oasis}
+    2: @router.get("/usuarios/{uid}")
+    2: def perfil(uid:int):
+>>>>>>  with SessionLocal() as s:
+>>>>>>   u=s.get(Usuario,uid)
+>>>>>>   if not u:raise HTTPException(404,"Usuario no encontrado.")
+>>>>>>   tx=s.scalars(select(TransaccionPuntos).where(TransaccionPuntos.usuario_id==uid).order_by(TransaccionPuntos.creado_en.desc())).all();canjes=s.scalars(select(Canje).where(Canje.usuario_id==uid).order_by(Canje.creado_en.desc())).all();rep=s.scalars(select(Reporte).where(Reporte.usuario_id==uid).order_by(Reporte.creado_en.desc())).all()
+>>>>>>   for c in canjes:_expiry(c)
+>>>>>>   s.commit()
+>>>>>>   return {"usuario_id":uid,"alias":u.alias,"saldo":saldo(s,uid),"historial":[{"delta":t.delta,"motivo":t.motivo,"referencia":t.referencia,"creado_en":t.creado_en.isoformat()} for t in tx],"reportes":[{"id":r.id,"categoria":r.categoria,"estado":r.estado} for r in rep],"canjes":[{"codigo":c.codigo,"estado":c.estado,"promocion_id":c.promocion_id} for c in canjes]}

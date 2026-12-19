@@ -1,0 +1,84 @@
+    1: from __future__ import annotations
+       
+    1: import math
+       
+    1: import networkx as nx
+    1: import osmnx as ox
+    1: import pytest
+    1: from sqlalchemy import create_engine, func, select
+    1: from sqlalchemy.orm import sessionmaker
+       
+    1: from app.db import Base
+    1: from app.models import Reporte
+       
+       
+    2: @pytest.fixture
+    2: def seed_context(tmp_path):
+           """Grafo pequeño y BD aislada para que el seed no dependa de OSM ni de red."""
+    2:     from scripts.seed_datos import ejecutar_seed
+       
+    2:     data_dir = tmp_path / "data"
+    2:     data_dir.mkdir()
+    2:     graph = nx.MultiDiGraph(crs="EPSG:4326")
+    2:     graph.add_node(1, x=-75.9130, y=4.7460)
+    2:     graph.add_node(2, x=-75.9115, y=4.7460)
+    2:     graph.add_node(3, x=-75.9100, y=4.7470)
+    2:     graph.add_edge(1, 2, key=0, length=150.0)
+    2:     graph.add_edge(2, 3, key=0, length=170.0)
+    2:     ox.save_graphml(graph, filepath=data_dir / "cartago_grafo_walk.graphml")
+       
+    2:     engine = create_engine(f"sqlite:///{(tmp_path / 'seed-test.db').as_posix()}")
+    2:     Base.metadata.create_all(engine)
+    2:     sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    2:     try:
+    2:         yield ejecutar_seed, tmp_path, engine, sessions, graph
+           finally:
+    2:         engine.dispose()
+       
+       
+    1: def _distancia_a_segmento_m(lat: float, lon: float, a: tuple[float, float], b: tuple[float, float]) -> float:
+           """Distancia local aproximada en metros; suficiente para el umbral de 35 m."""
+  120:     lat0 = math.radians(lat)
+  120:     escala_x = 111_320 * math.cos(lat0)
+  120:     escala_y = 111_320
+  120:     px, py = (lon * escala_x, lat * escala_y)
+  120:     ax, ay = (a[0] * escala_x, a[1] * escala_y)
+  120:     bx, by = (b[0] * escala_x, b[1] * escala_y)
+  120:     dx, dy = bx - ax, by - ay
+  120:     largo2 = dx * dx + dy * dy
+  120:     t = 0.0 if largo2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / largo2))
+  120:     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+       
+       
+    1: def test_seed_es_idempotente(seed_context):
+    1:     ejecutar_seed, base_dir, engine, sessions, _ = seed_context
+       
+    1:     ejecutar_seed(base_dir=base_dir, descarga_osm=False, session_factory=sessions, db_engine=engine)
+    2:     with sessions() as session:
+    1:         primer_conteo = session.scalar(select(func.count()).select_from(Reporte))
+       
+    1:     ejecutar_seed(base_dir=base_dir, descarga_osm=False, session_factory=sessions, db_engine=engine)
+    2:     with sessions() as session:
+    1:         segundo_conteo = session.scalar(select(func.count()).select_from(Reporte))
+       
+    1:     assert primer_conteo >= 50
+    1:     assert segundo_conteo == primer_conteo
+       
+       
+    1: def test_reportes_demo_quedan_junto_a_aristas_del_grafo(seed_context):
+    1:     ejecutar_seed, base_dir, engine, sessions, graph = seed_context
+    1:     ejecutar_seed(base_dir=base_dir, descarga_osm=False, session_factory=sessions, db_engine=engine)
+       
+    1:     segmentos = []
+    3:     for origen, destino, *_ in graph.edges(keys=True):
+    2:         a = (graph.nodes[origen]["x"], graph.nodes[origen]["y"])
+    2:         b = (graph.nodes[destino]["x"], graph.nodes[destino]["y"])
+    2:         segmentos.append((a, b))
+       
+    2:     with sessions() as session:
+    1:         reportes = session.scalars(select(Reporte).where(Reporte.es_demo.is_(True))).all()
+       
+    1:     assert len(reportes) >= 50
+   61:     for reporte in reportes:
+  240:         distancia = min(_distancia_a_segmento_m(reporte.lat, reporte.lon, a, b) for a, b in segmentos)
+   60:         assert distancia <= 35, f"Reporte {reporte.id} quedó a {distancia:.1f} m de una arista"

@@ -1,0 +1,132 @@
+    1: """Índice de Comodidad Urbana determinista, con factores y desglose visibles."""
+       
+    1: from __future__ import annotations
+       
+    1: import math
+    1: from typing import Any
+       
+    1: from app.config import (
+           CORE_COMFORT_CATEGORIES,
+           CORE_COMFORT_WEIGHTS,
+           SHADOW_DIFFUSE_RADIATION_FACTOR,
+           SHADOW_DIRECT_RADIATION_FACTOR,
+           SHADOW_UV_FACTOR,
+       )
+       
+       
+    1: def _valor(clima: dict[str, Any], clave: str, defecto: float) -> float:
+  132:     valor = clima.get(clave, defecto)
+  132:     try:
+  132:         numero = float(valor)
+>>>>>>     except (TypeError, ValueError):
+>>>>>>         return defecto
+  132:     return numero if math.isfinite(numero) else defecto
+       
+       
+    1: def _limitar(valor: float, minimo: float = 0.0, maximo: float = 100.0) -> float:
+   88:     return max(minimo, min(maximo, valor))
+       
+       
+    1: def _puntajes(clima: dict[str, Any], en_sombra: bool) -> dict[str, Any]:
+   12:     temperatura = _valor(clima, "temperature_2m", 23.0)
+   12:     aparente = _valor(clima, "apparent_temperature", temperatura)
+   12:     humedad = _limitar(_valor(clima, "relative_humidity_2m", 72.0))
+   12:     viento = max(0.0, _valor(clima, "wind_speed_10m", 1.5))
+   12:     directa = max(0.0, _valor(clima, "direct_radiation", 0.0))
+   12:     difusa = max(0.0, _valor(clima, "diffuse_radiation", 0.0))
+   12:     global_horizontal = max(0.0, _valor(clima, "shortwave_radiation", directa + difusa))
+   12:     uv = max(0.0, _valor(clima, "uv_index", 0.0))
+   12:     lluvia = max(0.0, _valor(clima, "precipitation", 0.0))
+   12:     nubosidad = _limitar(_valor(clima, "cloud_cover", 55.0))
+   12:     es_de_noche = not bool(int(_valor(clima, "is_day", 1)))
+       
+   12:     directa_efectiva = directa
+   12:     difusa_efectiva = difusa
+   12:     uv_efectiva = uv
+   12:     if es_de_noche:
+    4:         directa_efectiva = difusa_efectiva = uv_efectiva = 0.0
+    8:     elif en_sombra:
+    1:         directa_efectiva *= SHADOW_DIRECT_RADIATION_FACTOR
+    1:         difusa_efectiva *= SHADOW_DIFFUSE_RADIATION_FACTOR
+    1:         uv_efectiva *= SHADOW_UV_FACTOR
+       
+   12:     radiacion_total = directa + difusa
+   12:     if radiacion_total <= 0.0:
+    2:         radiacion_total = global_horizontal
+   12:     radiacion_efectiva = directa_efectiva + difusa_efectiva
+   12:     if directa + difusa <= 0.0 and not es_de_noche:
+>>>>>>         radiacion_efectiva = global_horizontal * (
+>>>>>>             SHADOW_DIFFUSE_RADIATION_FACTOR if en_sombra else 1.0
+               )
+       
+   12:     puntaje_termico = _limitar(100.0 - max(0.0, aparente - 21.0) * 4.5)
+   12:     puntaje_radiacion = 100.0 if es_de_noche else _limitar(100.0 - radiacion_efectiva / 9.0)
+   12:     puntaje_uv = 100.0 if es_de_noche else _limitar(100.0 - uv_efectiva * 7.5)
+   12:     penalidad_humedad = max(0.0, humedad - 55.0) * 1.15 + max(0.0, 30.0 - humedad) * 0.35
+   12:     puntaje_humedad = _limitar(100.0 - penalidad_humedad - min(30.0, lluvia * 2.0))
+   12:     puntaje_viento = _limitar(100.0 - max(0.0, viento - 4.0) * 4.0 - max(0.0, 1.0 - viento) * 5.0)
+       
+   12:     subindices = {
+   12:         "estres_termico": round(puntaje_termico, 1),
+   12:         "carga_radiacion": round(puntaje_radiacion, 1),
+   12:         "carga_uv": round(puntaje_uv, 1),
+   12:         "humedad": round(puntaje_humedad, 1),
+   12:         "viento": round(puntaje_viento, 1),
+           }
+   84:     indice = sum(subindices[nombre] * CORE_COMFORT_WEIGHTS[nombre] for nombre in subindices)
+   12:     return {
+   12:         "indice": round(_limitar(indice), 1),
+   12:         "subindices": subindices,
+   12:         "uv_efectiva": round(uv_efectiva, 2),
+   12:         "radiacion_efectiva_w_m2": round(radiacion_efectiva, 1),
+   12:         "radiacion_sin_sombra_w_m2": round(radiacion_total, 1),
+   12:         "es_de_noche": es_de_noche,
+   12:         "nubosidad_pct": round(nubosidad, 1),
+   12:         "temperatura_aparente_c": round(aparente, 1),
+           }
+       
+       
+    1: def calcular_indice_comodidad(clima: dict[str, Any], en_sombra: bool = False) -> dict[str, Any]:
+           """Calcula el índice (0–100), factores y beneficio hipotético de la sombra.
+       
+           Las variables numéricas las calcula Python. A igual clima, una sombra solo
+           reduce radiación directa/UV y conserva parcialmente la difusa; no empeora
+           el índice. De noche se ignoran radiación y UV.
+           """
+    6:     al_sol = _puntajes(clima, en_sombra=False)
+    6:     actual = _puntajes(clima, en_sombra=en_sombra)
+    6:     indice = actual["indice"]
+    6:     categoria, color = "Peligroso", "#C83E4D"
+   17:     for umbral, nombre, color_categoria in CORE_COMFORT_CATEGORIES:
+   17:         if indice >= umbral:
+    6:             categoria, color = nombre, color_categoria
+    6:             break
+       
+    6:     ganancia_indice = max(0.0, round(actual["indice"] - al_sol["indice"], 1))
+    6:     uv_reducida = max(0.0, round(al_sol["uv_efectiva"] - actual["uv_efectiva"], 2))
+    6:     return {
+    6:         "indice": indice,
+    6:         "categoria": categoria,
+    6:         "color": color,
+    6:         "desglose": {
+    6:             "subindices": actual["subindices"],
+    6:             "pesos": dict(CORE_COMFORT_WEIGHTS),
+    6:             "temperatura_aparente_c": actual["temperatura_aparente_c"],
+    6:             "radiacion_efectiva_w_m2": actual["radiacion_efectiva_w_m2"],
+    6:             "radiacion_sin_sombra_w_m2": actual["radiacion_sin_sombra_w_m2"],
+    6:             "uv_efectiva": actual["uv_efectiva"],
+    6:             "nubosidad_pct": actual["nubosidad_pct"],
+    6:             "es_de_noche": actual["es_de_noche"],
+               },
+    6:         "en_sombra": bool(en_sombra),
+    6:         "es_de_noche": actual["es_de_noche"],
+    6:         "uv_efectiva": actual["uv_efectiva"],
+    6:         "calor_ahorrado": {
+    6:             "diferencia_indice": ganancia_indice,
+    6:             "uv_efectiva_reducida": uv_reducida,
+   12:             "radiacion_efectiva_reducida_w_m2": max(
+    6:                 0.0,
+    6:                 round(al_sol["radiacion_efectiva_w_m2"] - actual["radiacion_efectiva_w_m2"], 1),
+                   ),
+               },
+           }

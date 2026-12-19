@@ -1,0 +1,449 @@
+    1: """Descarga los datos base de Cartago y siembra registros de demostración.
+       
+       Los objetos que no provienen de OpenStreetMap se marcan siempre como demo o
+       aproximados. El script conserva las fuentes geográficas descargadas entre
+       ejecuciones; ``--reset`` reinicia los registros de la base de datos, pero no
+       borra los archivos OSM ya obtenidos.
+       """
+       
+    1: from __future__ import annotations
+       
+    1: import argparse
+    1: import json
+    1: import logging
+    1: import random
+    1: import sys
+    1: import time
+    1: from datetime import datetime, timedelta, timezone
+    1: from pathlib import Path
+    1: from typing import Any
+       
+    1: from sqlalchemy import delete, select
+       
+    1: from app.config import (
+           OSM_NETWORK_TIMEOUT_SECONDS,
+           OSM_OVERPASS_RATE_LIMIT,
+           OSM_OVERPASS_URL,
+           OSM_RETRIES,
+           OSM_RETRY_BACKOFF_SECONDS,
+       )
+       
+    1: logger = logging.getLogger("sombra.seed")
+       
+    1: CENTRO_CARTAGO = (4.7464, -75.9117)
+    1: PLACE = "Cartago, Valle del Cauca, Colombia"
+       # Coordenadas aproximadas para que la app tenga barrios aunque OSM no publique
+       # suficientes polígonos. Se identifican como aproximadas en la tabla.
+    1: BARRIOS_APROXIMADOS: tuple[tuple[str, float, float], ...] = (
+           ("Centro", 4.7464, -75.9117),
+           ("Santa Ana", 4.7511, -75.9077),
+           ("Zaragoza", 4.7207, -75.9168),
+           ("El Prado", 4.7561, -75.9021),
+           ("La Isleta", 4.7392, -75.9160),
+           ("San Nicolás", 4.7398, -75.9050),
+           ("Guadalupe", 4.7580, -75.9171),
+       )
+       
+    1: SITIOS_DEMO: tuple[dict[str, Any], ...] = (
+    1:     {"nombre": "Casa del Virrey", "categoria": "patrimonio", "descripcion_historica": "Inmueble patrimonial de Cartago. Descripción general de demostración; verificar datos históricos, horarios y acceso.", "lat": 4.7463, "lon": -75.9114, "costo_cop": 0, "duracion_min": 35, "horario_apertura": "09:00", "horario_cierre": "17:00", "techado": True},
+    1:     {"nombre": "Catedral de Nuestra Señora del Carmen", "categoria": "religioso", "descripcion_historica": "Templo católico de la ciudad. Reseña y horarios pendientes de verificación con fuentes locales.", "lat": 4.7469, "lon": -75.9125, "costo_cop": 0, "duracion_min": 25, "horario_apertura": "08:00", "horario_cierre": "18:00", "techado": True},
+    1:     {"nombre": "Catedral de San Vicente", "categoria": "religioso", "descripcion_historica": "Punto de interés religioso incluido para demostración; confirmar denominación, reseña y horarios antes de publicar.", "lat": 4.7467, "lon": -75.9118, "costo_cop": 0, "duracion_min": 25, "horario_apertura": "08:00", "horario_cierre": "18:00", "techado": True},
+    1:     {"nombre": "Plaza de Bolívar", "categoria": "espacio_publico", "descripcion_historica": "Plaza central propuesta como punto de interés. Descripción general; verificar detalles históricos y programación local.", "lat": 4.7464, "lon": -75.9120, "costo_cop": 0, "duracion_min": 25, "horario_apertura": "00:00", "horario_cierre": "23:59", "techado": False},
+    1:     {"nombre": "Parque de La Isleta", "categoria": "parque", "descripcion_historica": "Zona verde urbana de interés local. Información de sombra, accesibilidad y horarios por verificar.", "lat": 4.7392, "lon": -75.9160, "costo_cop": 0, "duracion_min": 40, "horario_apertura": "06:00", "horario_cierre": "18:00", "techado": False},
+    1:     {"nombre": "Casa de la Cultura", "categoria": "cultura", "descripcion_historica": "Equipamiento cultural sugerido como destino. Actividades y reseña específica por verificar.", "lat": 4.7476, "lon": -75.9108, "costo_cop": 0, "duracion_min": 45, "horario_apertura": "09:00", "horario_cierre": "17:00", "techado": True},
+    1:     {"nombre": "Taller de bordado tradicional (demo)", "categoria": "artesania", "descripcion_historica": "Categoría de experiencia artesanal local; el establecimiento, la dirección y la disponibilidad son datos ficticios de demostración.", "lat": 4.7482, "lon": -75.9097, "costo_cop": 0, "duracion_min": 45, "horario_apertura": "09:00", "horario_cierre": "17:00", "techado": True},
+       )
+       
+    1: MARCAS_DEMO: tuple[dict[str, Any], ...] = (
+    1:     {"nombre": "Café Sombra Demo", "tipo": "cafeteria", "direccion": "Ubicación de demostración, Centro", "lat": 4.7468, "lon": -75.9104, "es_oasis": True},
+    1:     {"nombre": "Frutas del Parque Demo", "tipo": "alimentos", "direccion": "Ubicación de demostración, Centro", "lat": 4.7474, "lon": -75.9122, "es_oasis": True},
+    1:     {"nombre": "Bici Cartago Demo", "tipo": "movilidad", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7490, "lon": -75.9086, "es_oasis": False},
+    1:     {"nombre": "Agua Clara Demo", "tipo": "hidratacion", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7450, "lon": -75.9098, "es_oasis": True},
+    1:     {"nombre": "Librería Ceiba Demo", "tipo": "comercio", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7485, "lon": -75.9132, "es_oasis": False},
+    1:     {"nombre": "Pan del Río Demo", "tipo": "panaderia", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7500, "lon": -75.9112, "es_oasis": True},
+    1:     {"nombre": "Taller Hilo Demo", "tipo": "artesania", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7478, "lon": -75.9077, "es_oasis": False},
+    1:     {"nombre": "Mercado Verde Demo", "tipo": "alimentos", "direccion": "Ubicación de demostración, Cartago", "lat": 4.7438, "lon": -75.9125, "es_oasis": True},
+       )
+       
+       
+    1: def _rutas(base_dir: Path) -> dict[str, Path]:
+   15:     data_dir = base_dir / "data"
+   15:     return {
+   15:         "walk": data_dir / "cartago_grafo_walk.graphml",
+   15:         "drive": data_dir / "cartago_grafo_drive.graphml",
+   15:         "buildings": data_dir / "cartago_edificios.geojson",
+   15:         "trees": data_dir / "cartago_arboles.geojson",
+   15:         "parks": data_dir / "cartago_areas_verdes.geojson",
+   15:         "urban": data_dir / "cartago_elementos_urbanos.geojson",
+           }
+       
+       
+    1: def _con_reintentos(nombre: str, operacion: Any) -> Any | None:
+>>>>>>     for intento in range(1, OSM_RETRIES + 1):
+>>>>>>         try:
+>>>>>>             resultado = operacion()
+>>>>>>             if resultado is None or getattr(resultado, "empty", False):
+>>>>>>                 logger.warning("La fuente OSM '%s' no devolvió elementos.", nombre)
+>>>>>>                 return resultado
+>>>>>>             return resultado
+>>>>>>         except Exception as exc:  # OSMnx puede propagar errores de HTTP/Overpass diversos.
+>>>>>>             if intento == OSM_RETRIES:
+>>>>>>                 logger.error("No se pudo obtener '%s' tras %s intentos: %s", nombre, OSM_RETRIES, exc)
+>>>>>>                 return None
+>>>>>>             pausa = OSM_RETRY_BACKOFF_SECONDS * intento
+>>>>>>             logger.warning("Fallo al obtener '%s' (intento %s/%s): %s. Reintento en %ss.", nombre, intento, OSM_RETRIES, exc, pausa)
+>>>>>>             time.sleep(pausa)
+>>>>>>     return None
+       
+       
+    1: def descargar_datos_osm(base_dir: Path) -> dict[str, Any]:
+           """Descarga y guarda grafos peatonal/vehicular y capas OSM.
+       
+           Las fuentes vacías o fallidas se reportan y se omiten. Los archivos válidos
+           existentes se conservan ante un fallo para no perder datos locales.
+           """
+>>>>>>     try:
+>>>>>>         import osmnx as ox
+>>>>>>         import geopandas as gpd
+>>>>>>         from shapely.geometry import mapping
+>>>>>>     except ImportError as exc:
+>>>>>>         raise RuntimeError("Falta instalar osmnx, geopandas o shapely para descargar datos OSM.") from exc
+       
+>>>>>>     ox.settings.overpass_url = OSM_OVERPASS_URL
+>>>>>>     ox.settings.overpass_rate_limit = OSM_OVERPASS_RATE_LIMIT
+>>>>>>     ox.settings.requests_timeout = OSM_NETWORK_TIMEOUT_SECONDS
+       
+>>>>>>     paths = _rutas(base_dir)
+>>>>>>     data_dir = paths["walk"].parent
+>>>>>>     data_dir.mkdir(parents=True, exist_ok=True)
+>>>>>>     summary: dict[str, Any] = {}
+       
+>>>>>>     for name, network_type in (("walk", "walk"), ("drive", "drive")):
+>>>>>>         path = paths[name]
+>>>>>>         if path.exists() and path.stat().st_size > 0:
+>>>>>>             logger.info("Se conserva el grafo existente: %s", path.name)
+>>>>>>             continue
+>>>>>>         graph = _con_reintentos(name, lambda nt=network_type: ox.graph_from_place(PLACE, network_type=nt, simplify=True))
+>>>>>>         if graph is None:
+>>>>>>             summary[name] = None
+>>>>>>             continue
+>>>>>>         try:
+>>>>>>             ox.save_graphml(graph, filepath=path)
+>>>>>>             summary[name] = {"nodes": len(graph.nodes), "edges": len(graph.edges)}
+>>>>>>         except Exception as exc:
+>>>>>>             logger.error("No se pudo guardar el grafo %s: %s", name, exc)
+>>>>>>             summary[name] = None
+       
+>>>>>>     specs = (
+>>>>>>         ("buildings", {"building": True}),
+>>>>>>         ("trees", {"natural": ["tree", "tree_row"]}),
+>>>>>>         ("parks", {"leisure": ["park", "garden", "playground"], "landuse": ["grass", "recreation_ground", "village_green"]}),
+>>>>>>         ("urban", {"covered": "yes", "lit": True, "building": ["arcade", "roof"]}),
+           )
+>>>>>>     for name, tags in specs:
+>>>>>>         path = paths[name]
+>>>>>>         if path.exists() and path.stat().st_size > 0:
+>>>>>>             try:
+>>>>>>                 existing = gpd.read_file(path)
+>>>>>>                 if not existing.empty:
+>>>>>>                     logger.info("Se conserva la capa existente: %s", path.name)
+>>>>>>                     summary[name] = len(existing)
+>>>>>>                     continue
+>>>>>>             except Exception:
+>>>>>>                 logger.warning("La capa local %s no se pudo leer; se intentará descargar de nuevo.", path.name)
+>>>>>>         features = _con_reintentos(name, lambda tags=tags: ox.features_from_place(PLACE, tags=tags))
+>>>>>>         if features is None:
+>>>>>>             summary[name] = 0
+>>>>>>             continue
+>>>>>>         try:
+                   # GeoJSON requiere geometrías serializables y CRS geográfico.
+>>>>>>             if features.crs is not None and features.crs.to_epsg() != 4326:
+>>>>>>                 features = features.to_crs(epsg=4326)
+>>>>>>             features.to_file(path, driver="GeoJSON", index=False)
+>>>>>>             summary[name] = len(features)
+>>>>>>         except Exception as exc:
+>>>>>>             logger.error("No se pudo guardar capa '%s': %s", name, exc)
+>>>>>>             summary[name] = None
+>>>>>>     return summary
+       
+       
+    1: def obtener_grafos(base_dir: Path, descargar: bool = True) -> tuple[Any | None, Any | None]:
+           """Carga los GraphML locales y descarga únicamente los que faltan."""
+    3:     paths = _rutas(base_dir)
+    3:     paths["walk"].parent.mkdir(parents=True, exist_ok=True)
+    3:     if descargar and (not paths["walk"].exists() or not paths["drive"].exists()):
+>>>>>>         descargar_datos_osm(base_dir)
+    3:     try:
+    3:         import osmnx as ox
+>>>>>>     except ImportError:
+>>>>>>         logger.error("OSMnx no está instalado; no es posible cargar los grafos.")
+>>>>>>         return None, None
+    3:     graphs: list[Any | None] = []
+    9:     for key in ("walk", "drive"):
+    6:         path = paths[key]
+    6:         try:
+    6:             graphs.append(ox.load_graphml(filepath=path) if path.exists() else None)
+>>>>>>         except Exception as exc:
+>>>>>>             logger.error("No se pudo leer %s: %s", path.name, exc)
+>>>>>>             graphs.append(None)
+    3:     return graphs[0], graphs[1]
+       
+       
+    1: def _barrios_desde_osm(base_dir: Path) -> list[dict[str, Any]]:
+           """Lee barrios etiquetados en OSM; el resto se añade como aproximado."""
+>>>>>>     try:
+>>>>>>         import osmnx as ox
+>>>>>>     except ImportError:
+>>>>>>         return []
+>>>>>>     places = _con_reintentos("barrios", lambda: ox.features_from_place(PLACE, tags={"place": ["suburb", "neighbourhood"]}))
+>>>>>>     if places is None or getattr(places, "empty", False):
+>>>>>>         return []
+>>>>>>     salida = []
+>>>>>>     for _, row in places.iterrows():
+>>>>>>         nombre = row.get("name")
+>>>>>>         geometry = row.geometry
+>>>>>>         if not nombre or geometry is None or geometry.is_empty:
+>>>>>>             continue
+>>>>>>         centro = geometry.representative_point()
+>>>>>>         geometry_simple = geometry.simplify(0.0001, preserve_topology=True)
+>>>>>>         salida.append({"nombre": str(nombre), "lat": float(centro.y), "lon": float(centro.x), "geometria": json.dumps(geometry_simple.__geo_interface__), "aproximado": False})
+>>>>>>     return salida
+       
+       
+    1: def _datos_barrios(base_dir: Path) -> list[dict[str, Any]]:
+>>>>>>     barrios = _barrios_desde_osm(base_dir)
+>>>>>>     nombres = {b["nombre"].casefold() for b in barrios}
+           # Aunque haya polígonos OSM, conservar los nombres principales que pide el producto.
+>>>>>>     for nombre, lat, lon in BARRIOS_APROXIMADOS:
+>>>>>>         if nombre.casefold() not in nombres:
+>>>>>>             barrios.append({"nombre": nombre, "lat": lat, "lon": lon, "geometria": None, "aproximado": True})
+>>>>>>     return barrios
+       
+       
+    1: def _upsert(session: Any, model: Any, key_field: str, key_value: Any, values: dict[str, Any]) -> Any:
+   90:     obj = session.scalar(select(model).where(getattr(model, key_field) == key_value))
+   90:     if obj is None:
+   60:         obj = model(**{key_field: key_value, **values})
+   60:         session.add(obj)
+           else:
+  246:         for field, value in values.items():
+  216:             setattr(obj, field, value)
+   90:     session.flush()
+   90:     return obj
+       
+       
+    1: def _reset_demo(session: Any, models: dict[str, Any]) -> None:
+           """Borra únicamente datos de catálogo/demo para conservar datos ajenos."""
+>>>>>>     Reporte = models["Reporte"]
+>>>>>>     Promocion = models["Promocion"]
+>>>>>>     MarcaAliada = models["MarcaAliada"]
+>>>>>>     demo_brand_ids = select(MarcaAliada.id).where(MarcaAliada.es_demo.is_(True))
+>>>>>>     demo_promo_ids = select(Promocion.id).where(
+>>>>>>         Promocion.marca_id.in_(demo_brand_ids),
+>>>>>>         Promocion.titulo.like("Beneficio de bienvenida #%"),
+           )
+>>>>>>     session.execute(delete(models["Canje"]).where(models["Canje"].promocion_id.in_(demo_promo_ids)))
+>>>>>>     session.execute(delete(Promocion).where(Promocion.id.in_(demo_promo_ids)))
+>>>>>>     session.execute(delete(Reporte).where(Reporte.es_demo.is_(True)))
+>>>>>>     session.execute(delete(models["Patrocinio"]).where(models["Patrocinio"].marca_id.in_(demo_brand_ids)))
+>>>>>>     session.execute(delete(MarcaAliada).where(MarcaAliada.es_demo.is_(True)))
+>>>>>>     session.execute(delete(models["SitioTuristico"]).where(models["SitioTuristico"].es_demo.is_(True)))
+>>>>>>     demo_user = session.scalar(select(models["Usuario"]).where(models["Usuario"].alias == "sombra_demo"))
+>>>>>>     if demo_user is not None:
+>>>>>>         session.execute(delete(models["Canje"]).where(models["Canje"].usuario_id == demo_user.id))
+>>>>>>         session.execute(delete(models["TransaccionPuntos"]).where(models["TransaccionPuntos"].usuario_id == demo_user.id))
+>>>>>>         session.delete(demo_user)
+>>>>>>     session.flush()
+       
+       
+    1: def _seed_barrio(session: Any, model: Any, data: dict[str, Any]) -> Any:
+   42:     return _upsert(session, model, "nombre", data["nombre"], {
+   21:         "centroide_lat": data["lat"], "centroide_lon": data["lon"], "geometria": data["geometria"], "es_aproximado": data["aproximado"]
+           })
+       
+       
+    1: def _seed_sitios(session: Any, model: Any) -> int:
+   24:     for item in SITIOS_DEMO:
+   21:         _upsert(session, model, "nombre", item["nombre"], {**item, "es_demo": True, "sombra": item["techado"]})
+    3:     return len(SITIOS_DEMO)
+       
+       
+    1: def _seed_marcas_y_promos(session: Any, MarcaAliada: Any, Promocion: Any) -> tuple[int, int]:
+    3:     promos = 0
+   27:     for index, item in enumerate(MARCAS_DEMO, start=1):
+   24:         marca = _upsert(session, MarcaAliada, "nombre", item["nombre"], {**item, "es_demo": True})
+   24:         promo = {"titulo": f"Beneficio de bienvenida #{index}", "descuento": "10% (demo)", "costo_puntos": 20 + index * 5, "stock": 25, "vigencia": datetime.now(timezone.utc) + timedelta(days=90)}
+   24:         _upsert(session, Promocion, "titulo", promo["titulo"], {**promo, "marca_id": marca.id})
+   24:         promos += 1
+    3:     return len(MARCAS_DEMO), promos
+       
+       
+    1: def _coords_nodos(grafo: Any | None) -> list[tuple[float, float]]:
+    3:     if grafo is None:
+>>>>>>         return []
+    3:     coords = []
+   12:     for _, nodo in grafo.nodes(data=True):
+    9:         try:
+    9:             lon, lat = float(nodo["x"]), float(nodo["y"])
+>>>>>>         except (KeyError, TypeError, ValueError):
+>>>>>>             continue
+               # La consulta de OSM por nombre es el filtro geográfico principal; se
+               # descartan valores anómalos fuera del municipio aproximado.
+    9:         if 4.65 <= lat <= 4.84 and -76.02 <= lon <= -75.80:
+    9:             coords.append((lat, lon))
+    3:     return coords
+       
+       
+    1: def _seed_reportes(session: Any, Reporte: Any, Usuario: Any, coords: list[tuple[float, float]], barrios: list[dict[str, Any]]) -> int:
+    3:     if not coords:
+>>>>>>         logger.warning("No hay nodos de calle locales; se omite la siembra de reportes para no inventar coordenadas viales.")
+>>>>>>         return 0
+    3:     user = session.scalar(select(Usuario).where(Usuario.alias == "sombra_demo"))
+    3:     if user is None:
+    2:         user = Usuario(alias="sombra_demo", puntos_saldo=0)
+    2:         session.add(user)
+    2:         session.flush()
+    3:     categorias = ("bache", "alumbrado", "basura", "arbolado")
+    3:     urgencias = ("baja", "media", "alta", "critica")
+    3:     estados = ("pendiente", "en_proceso", "resuelto")
+    3:     rng = random.Random(42618)
+    3:     ahora = datetime.now(timezone.utc)
+  183:     for indice in range(60):
+  180:         barrio_data = barrios[indice % len(barrios)] if barrios else {"nombre": "Centro", "lat": CENTRO_CARTAGO[0], "lon": CENTRO_CARTAGO[1]}
+  180:         barrio = barrio_data["nombre"]
+  180:         lat_centro, lon_centro = barrio_data["lat"], barrio_data["lon"]
+               # Mantener el nombre del barrio coherente con la ubicación: se toma un
+               # nodo vial cercano a su centroide, nunca una coordenada aleatoria de
+               # todo el municipio.
+  900:         cercanos = [p for p in coords if abs(p[0] - lat_centro) <= 0.008 and abs(p[1] - lon_centro) <= 0.008]
+  180:         if not cercanos:
+  312:             cercanos = [min(coords, key=lambda p: (p[0] - lat_centro) ** 2 + (p[1] - lon_centro) ** 2)]
+  180:         lat, lon = cercanos[rng.randrange(len(cercanos))]
+  180:         creado = ahora - timedelta(days=rng.randrange(0, 240), hours=rng.randrange(0, 24))
+  180:         estado = estados[indice % len(estados)]
+  180:         resuelto = creado + timedelta(hours=rng.randrange(8, 120)) if estado == "resuelto" else None
+ 3060:         valores = {
+  180:             "usuario_id": user.id,
+  180:             "categoria": categorias[indice % len(categorias)],
+  180:             "urgencia": urgencias[(indice * 3) % len(urgencias)],
+  180:             "estado": estado,
+  180:             "descripcion": f"Registro histórico de demostración #{indice + 1}; validar en terreno.",
+  540:             "lat": lat, "lon": lon, "barrio": barrio,
+  540:             "foto_antes": None, "foto_despues": None, "hash_imagen": None,
+  360:             "confirmaciones": indice % 4, "prioridad": 1 + (indice % 5),
+  540:             "es_demo": True, "creado_en": creado, "resuelto_en": resuelto,
+               }
+  180:         existente = session.scalar(select(Reporte).where(Reporte.es_demo.is_(True), Reporte.descripcion == valores["descripcion"]))
+  180:         if existente is None:
+  120:             session.add(Reporte(**valores))
+    3:     session.flush()
+    3:     return 60
+       
+       
+    2: def ejecutar_seed(
+    1:     reset: bool = False,
+           *,
+    1:     base_dir: Path | None = None,
+    1:     descarga_osm: bool = True,
+    1:     db_engine: Any | None = None,
+    1:     session_factory: Any | None = None,
+       ) -> dict[str, Any]:
+           """Ejecuta seed idempotente; ``base_dir`` suele ser la carpeta ``backend``."""
+    3:     if base_dir is None:
+>>>>>>         base_dir = Path(__file__).resolve().parents[1]
+    3:     base_dir = Path(base_dir)
+    3:     (base_dir / "data").mkdir(parents=True, exist_ok=True)
+    3:     from app.db import Base, SessionLocal, engine
+    3:     from app.models import Barrio, Canje, MarcaAliada, Patrocinio, Promocion, Reporte, SitioTuristico, TransaccionPuntos, Usuario
+       
+    3:     db_engine = db_engine or engine
+    3:     session_factory = session_factory or SessionLocal
+    3:     if reset and getattr(db_engine.dialect, "name", None) != "sqlite":
+>>>>>>         raise ValueError("--reset solo está permitido en la base SQLite local configurada.")
+    3:     Base.metadata.create_all(bind=db_engine)
+    3:     if descarga_osm:
+>>>>>>         try:
+>>>>>>             descargar_datos_osm(base_dir)
+>>>>>>         except RuntimeError as exc:
+>>>>>>             logger.error("Descarga OSM no disponible: %s", exc)
+    3:     graf_walk, graf_drive = obtener_grafos(base_dir, descargar=False)
+   51:     barrios_data = _datos_barrios(base_dir) if descarga_osm else [
+   21:         {"nombre": nombre, "lat": lat, "lon": lon, "geometria": None, "aproximado": True}
+   24:         for nombre, lat, lon in BARRIOS_APROXIMADOS
+           ]
+    3:     models = {"Reporte": Reporte, "Canje": Canje, "Promocion": Promocion, "Patrocinio": Patrocinio, "MarcaAliada": MarcaAliada, "SitioTuristico": SitioTuristico, "Barrio": Barrio, "Usuario": Usuario, "TransaccionPuntos": TransaccionPuntos}
+    3:     session = session_factory()
+    3:     try:
+    3:         if reset:
+>>>>>>             _reset_demo(session, models)
+   24:         for barrio in barrios_data:
+   21:             _seed_barrio(session, Barrio, barrio)
+    3:         sitios = _seed_sitios(session, SitioTuristico)
+    3:         marcas, promociones = _seed_marcas_y_promos(session, MarcaAliada, Promocion)
+    3:         reportes = _seed_reportes(session, Reporte, Usuario, _coords_nodos(graf_walk), barrios_data)
+    3:         session.commit()
+>>>>>>     except Exception:
+>>>>>>         session.rollback()
+>>>>>>         raise
+           finally:
+    3:         session.close()
+       
+    3:     def contar_capa(key: str) -> int | None:
+    9:         path = _rutas(base_dir)[key]
+    9:         if not path.exists():
+    9:             return None
+>>>>>>         try:
+>>>>>>             import geopandas as gpd
+>>>>>>             return len(gpd.read_file(path))
+>>>>>>         except Exception:
+>>>>>>             return None
+       
+    3:     def contar_alturas() -> tuple[int | None, float | None]:
+    3:         try:
+    3:             import geopandas as gpd
+    3:             buildings = gpd.read_file(_rutas(base_dir)["buildings"])
+>>>>>>             if buildings.empty:
+>>>>>>                 return 0, 0.0
+>>>>>>             known = buildings["height"].notna() if "height" in buildings else None
+>>>>>>             if "building:levels" in buildings:
+>>>>>>                 levels = buildings["building:levels"].notna()
+>>>>>>                 known = levels if known is None else known | levels
+>>>>>>             if known is None:
+>>>>>>                 return len(buildings), 0.0
+>>>>>>             count = int(sum(known))
+>>>>>>             return len(buildings), round(100 * count / len(buildings), 1)
+    3:         except Exception:
+    3:             return None, None
+       
+    3:     edificios, pct_altura = contar_alturas()
+    3:     resumen = {
+    3:         "grafo_peatonal": {"nodos": len(graf_walk.nodes) if graf_walk is not None else 0, "aristas": len(graf_walk.edges) if graf_walk is not None else 0},
+    3:         "grafo_vehicular": {"nodos": len(graf_drive.nodes) if graf_drive is not None else 0, "aristas": len(graf_drive.edges) if graf_drive is not None else 0},
+    3:         "edificios": edificios, "edificios_con_altura_pct": pct_altura,
+    3:         "arboles": contar_capa("trees"), "parques": contar_capa("parks"), "elementos_urbanos": contar_capa("urban"),
+    3:         "barrios": len(barrios_data), "reportes_demo": reportes, "sitios_demo": sitios,
+    3:         "marcas_demo": marcas, "promociones_demo": promociones,
+           }
+    3:     logger.info("Resumen del seed: %s", resumen)
+    3:     return resumen
+       
+       
+    1: def main(argv: list[str] | None = None) -> int:
+>>>>>>     parser = argparse.ArgumentParser(description="Descarga capas OSM de Cartago y siembra datos demo de SOMBRA AI.")
+>>>>>>     parser.add_argument("--reset", action="store_true", help="Borra y vuelve a crear los registros demo en la base de datos.")
+>>>>>>     parser.add_argument("--sin-descarga", action="store_true", help="Usa únicamente los archivos OSM locales (útil para pruebas sin red).")
+>>>>>>     args = parser.parse_args(argv)
+>>>>>>     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+>>>>>>     try:
+>>>>>>         resumen = ejecutar_seed(reset=args.reset, descarga_osm=not args.sin_descarga)
+>>>>>>     except Exception as exc:
+>>>>>>         logger.exception("El seed no pudo completarse: %s", exc)
+>>>>>>         return 1
+>>>>>>     print("Resumen del seed de Cartago:")
+>>>>>>     for nombre, valor in resumen.items():
+>>>>>>         print(f"- {nombre}: {valor}")
+>>>>>>     return 0
+       
+       
+    1: if __name__ == "__main__":
+>>>>>>     raise SystemExit(main())

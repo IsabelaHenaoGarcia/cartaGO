@@ -1,0 +1,64 @@
+    1: from __future__ import annotations
+    1: import io
+    1: from datetime import datetime, timezone
+    1: from pathlib import Path
+    1: from PIL import Image
+    1: import pytest
+    1: from fastapi.testclient import TestClient
+    1: from sqlalchemy import create_engine
+    1: from sqlalchemy.orm import sessionmaker
+    1: from app.main import app
+    1: from app.db import Base
+    1: from app.models import Reporte
+    1: from app.routers import vision as router
+    1: from app.services import vision
+       
+    1: def jpeg(color="red", size=(32,32)):
+    9:  b=io.BytesIO();Image.new("RGB",size,color).save(b,format="JPEG");return b.getvalue()
+       
+    2: @pytest.fixture
+    2: def contexto(tmp_path,monkeypatch):
+    6:  engine=create_engine(f"sqlite:///{(tmp_path/'vision.db').as_posix()}");Base.metadata.create_all(engine);factory=sessionmaker(engine,expire_on_commit=False)
+    6:  monkeypatch.setattr(router,"SessionLocal",factory);monkeypatch.setattr(router,"invalidar_cache_penalizaciones",lambda:None);monkeypatch.setattr(vision.config,"UPLOADS_DIR",tmp_path/"uploads");monkeypatch.setattr(vision.config,"GEMINI_API_KEY","mock")
+    6:  yield factory,tmp_path
+    6:  engine.dispose()
+       
+    1: def test_clasificacion_gemini_simulada(monkeypatch):
+    2:  class R:text='{"foto_valida":true,"categoria":"bache","urgencia":"alta","descripcion":"Hueco visible","confianza":0.92,"motivo_urgencia":"Afecta el paso"}'
+    2:  class Models:
+    2:   def generate_content(self,**kw):return R()
+    2:  class Client:
+    1:   models=Models()
+    2:   def __init__(self,**kw):pass
+    2:   def close(self):pass
+    1:  import google.genai
+    1:  monkeypatch.setattr(google.genai,"Client",Client)
+    1:  assert vision.clasificar_imagen(jpeg())["categoria"]=="bache"
+       
+    2: @pytest.mark.parametrize("offset,duplicado",[(39,True),(41,False)])
+    2: def test_duplicado_por_distancia(offset,duplicado,contexto,monkeypatch):
+    2:  factory,tmp=contexto; monkeypatch.setattr(vision,"clasificar_imagen",lambda _: {"foto_valida":True,"categoria":"bache","urgencia":"media","descripcion":"bache","confianza":.9,"motivo_urgencia":"","fuente":"gemini","es_demo":False})
+    2:  lat=4.7464; lon=-75.9117+offset/(111320*__import__('math').cos(__import__('math').radians(lat)))
+    2:  with factory.begin() as s:s.add(Reporte(categoria="bache",urgencia="baja",estado="pendiente",descripcion="existente",lat=lat,lon=-75.9117,confirmaciones=0,prioridad=1,es_demo=False))
+    2:  with TestClient(app) as c:r=c.post("/api/vision/reportes",data={"lat":lat,"lon":lon},files={"archivo":("a.jpg",jpeg(),"image/jpeg")})
+    2:  assert r.status_code==200 and r.json()["duplicado"] is duplicado
+       
+    1: def test_imagen_invalida_rechazada(contexto):
+    1:  with TestClient(app) as c:r=c.post("/api/vision/reportes",data={"lat":4.7464,"lon":-75.9117},files={"archivo":("x.jpg",b"no es imagen","image/jpeg")})
+    1:  assert r.status_code==415
+       
+    1: def test_hash_perceptual_rechaza_reuso(contexto,monkeypatch):
+    1:  factory,tmp=contexto; monkeypatch.setattr(vision,"clasificar_imagen",lambda _: {"foto_valida":True,"categoria":"bache","urgencia":"baja","descripcion":"bache","confianza":.9,"motivo_urgencia":"","fuente":"gemini","es_demo":False})
+    1:  body=jpeg()
+    2:  with TestClient(app) as c:
+    1:   assert c.post("/api/vision/reportes",data={"lat":4.7464,"lon":-75.9117},files={"archivo":("a.jpg",body,"image/jpeg")}).status_code==200
+    1:   assert c.post("/api/vision/reportes",data={"lat":4.80,"lon":-75.80},files={"archivo":("b.jpg",body,"image/jpeg")}).status_code==409
+       
+    2: @pytest.mark.parametrize("reparado,estado",[(True,"resuelto"),(False,"pendiente")])
+    2: def test_resolucion_verificada_o_rechazada(reparado,estado,contexto,monkeypatch):
+    2:  factory,tmp=contexto; monkeypatch.setattr(vision,"clasificar_imagen",lambda _: {"foto_valida":True,"categoria":"bache","urgencia":"baja","descripcion":"bache","confianza":.9,"motivo_urgencia":"","fuente":"gemini","es_demo":False});monkeypatch.setattr(vision,"verificar_reparacion",lambda a,b:{"reparado":reparado,"confianza":.95,"descripcion":"simulado","fuente":"gemini"})
+    4:  with TestClient(app) as c:
+    2:   created=c.post("/api/vision/reportes",data={"lat":4.7464,"lon":-75.9117},files={"archivo":("a.jpg",jpeg(),"image/jpeg")}).json();res=c.post(f"/api/vision/reportes/{created['id']}/resolucion",files={"archivo":("despues.jpg",jpeg("green"),"image/jpeg")});assert res.status_code==200 and res.json()["estado"]==estado
+       
+    1: def test_fallback_sin_gemini_mantiene_revision(monkeypatch):
+    1:  monkeypatch.setattr(vision.config,"GEMINI_API_KEY","");assert vision.clasificar_imagen(jpeg())["fuente"]=="pendiente_clasificacion"
